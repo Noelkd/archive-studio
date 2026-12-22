@@ -4,6 +4,23 @@ A one-stop shop for working with video archives: bring in videos from YouTube or
 files, transcribe them, find the moments that matter, cut clips, add title cards, arrange
 them on a timeline and export the finished video. Free, local, Windows.
 
+## Minimum system requirements
+
+- **OS:** Windows 10 or 11, 64-bit
+- **CPU:** any 64-bit x86 processor (dual-core or better)
+- **RAM:** 8 GB minimum, 16 GB recommended
+- **GPU (optional):** NVIDIA graphics card with 6 GB+ VRAM and current drivers for fast
+  transcription and speaker labels. Without one the app still works on the CPU (pick the `cpu`
+  device and a lighter model such as `small.en`), just slower.
+- **Disk:** about 8 GB free for the full install (the speaker-label packages are most of it;
+  `-CoreOnly` needs about 3 GB), plus room for your videos, clips and exports
+- **Display:** 1366×768 or higher, 1920×1080 recommended
+- **Audio:** speakers or headphones for preview
+- **Python 3.11** (setup installs it for you if missing)
+- **Internet:** needed for setup, video downloads and the first Whisper / speaker model download.
+  After that, transcription, cutting and exporting all work offline.
+- **Hugging Face account** (free, optional): only for speaker labels.
+
 ## Quick start
 
 You need Windows, an internet connection and Python 3.11 (the setup script can install
