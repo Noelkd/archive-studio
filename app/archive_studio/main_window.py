@@ -223,8 +223,9 @@ class MainWindow(QMainWindow):
         self.cards_page = CardsPage(self)
         self.videos_page = VideosPage(self)
         self.download_page = DownloadPage(self)
-        self.pages = [self.search_page, self.library_page, self.timeline, self.cards_page,
-                      self.videos_page, self.download_page]
+        # nav order: Import -> Videos -> Title Cards -> Clip Library -> Timeline -> Search & Cut
+        self.pages = [self.download_page, self.videos_page, self.cards_page, self.library_page,
+                      self.timeline, self.search_page]
         self.stack = QStackedWidget()
         for p in self.pages:
             self.stack.addWidget(p)
@@ -233,8 +234,8 @@ class MainWindow(QMainWindow):
         self.nav.setFixedWidth(172)
         self.nav.setObjectName("nav")
         self.nav.setIconSize(QSize(0, 0))
-        for label in ("Search & Cut", "Clip Library", "Timeline & Export", "Title Cards",
-                      "Videos & Transcripts", "Import & Download"):
+        for label in ("Import & Download", "Videos & Transcripts", "Title Cards", "Clip Library",
+                      "Timeline & Export", "Search & Cut"):
             self.nav.addItem(QListWidgetItem("  " + label))
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav.setCurrentRow(0)
@@ -372,7 +373,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME} — {br.workspace_label()}")
         self.download_page.set_workspace(br.ROOT)
         self._show_workspace(True)
-        self.nav.setCurrentRow(0)
+        self.nav.setCurrentRow(self.pages.index(self.videos_page))
         self.refresh_library()
         self._sources_loaded = False
         self.run_task("Scanning workspace", _sources_job, self._sources_done, quiet=True)

@@ -67,20 +67,17 @@ ffmpeg/ffprobe come from: config `"ffmpeg"` → `D:\Archive Studio\ffmpeg\` → 
 
 ## Pages
 
-1. **Search & Cut** — fuzzy transcript search (instant) → **Locate (ASR)** (word-accurate timecodes
-   via Whisper; transcribes on demand when no transcript exists) → **Cut this clip** (locate → cut
-   → round-trip verify). Treatments: **A** full frame, **B** blur-fill (portrait footage), **C**
-   audio over a title card; optional 180° flip for upside-down phone footage.
-2. **Clip Library** — every clip in `build\clips` with duration, treatment, verify score, source and
-   matched text. Preview the source range, set new In/Out, re-cut from source, re-verify, rename,
-   delete, add to timeline.
-3. **Timeline & Export** — edit decision list with drag reordering, per-act totals and runtime vs
-   the 20:00 target, duplicate-passage check, save/load project, import an existing `edsl*.json`,
-   assemble (stream-copy concat), optional master pass to −14 LUFS / −1.5 dBTP, SRT from clip cues.
-4. **Title Cards** — PIL-rendered 1920×1080 cards (gradient + vignette + grain, Bahnschrift, amber
-   rule): title card, quote beat, or "what follows" tile (rows `Label | sentence`). Live preview,
-   render to `build\clips`.
-5. **Videos & Transcripts** — one screen for everything about the workspace's videos.
+The sidebar runs in workflow order: **Import & Download → Videos & Transcripts → Title Cards →
+Clip Library → Timeline & Export → Search & Cut**.
+
+1. **Import & Download** — **New archive…**; paste URLs (one per line): YouTube videos, playlists,
+   channels (`@handle`), Vimeo, X/Twitter, TikTok, Twitch, podcasts, direct `.mp4` links. Options:
+   quality cap (1080p/720p/480p/best), whole playlist vs single item, item limit, **subtitles →
+   transcripts** (manual + auto captions converted to `Transcripts\<title>.txt`), optional Whisper
+   transcription for videos without captions. Progress bar (file / % / speed / ETA) and **Stop**.
+   **Import local videos…** copies files (with same-name `.txt`/`.srt`/`.vtt`) into the archive.
+   YouTube needs yt-dlp's EJS solver (`--remote-components ejs:github`) plus Deno or Node on PATH.
+2. **Videos & Transcripts** — one screen for everything about the workspace's videos.
    *Left:* every video (date, title, duration, transcript state + speaker count; **Ctrl/Shift-click
    selects several**, **Transcribe all missing** handles the rest). *Top right:* preview player and
    range-cut controls for the current video — In/Out at the playhead, clip name, treatment
@@ -93,13 +90,19 @@ ffmpeg/ffprobe come from: config `"ffmpeg"` → `D:\Archive Studio\ffmpeg\` → 
    `build\studio\speakers\<tag>.json` stores turns + paragraph segments. **Name speakers…** renames
    `SPEAKER_n` to real names in transcript, sidecar and header; names you've used before are
    offered as suggestions. When pyannote is not installed the mode stays on *Text only*.
-6. **Import & Download** — **New archive…**; paste URLs (one per line): YouTube videos, playlists,
-   channels (`@handle`), Vimeo, X/Twitter, TikTok, Twitch, podcasts, direct `.mp4` links. Options:
-   quality cap (1080p/720p/480p/best), whole playlist vs single item, item limit, **subtitles →
-   transcripts** (manual + auto captions converted to `Transcripts\<title>.txt`), optional Whisper
-   transcription for videos without captions. Progress bar (file / % / speed / ETA) and **Stop**.
-   **Import local videos…** copies files (with same-name `.txt`/`.srt`/`.vtt`) into the archive.
-   YouTube needs yt-dlp's EJS solver (`--remote-components ejs:github`) plus Deno or Node on PATH.
+3. **Title Cards** — PIL-rendered 1920×1080 cards (gradient + vignette + grain, Bahnschrift, amber
+   rule): title card, quote beat, or "what follows" tile (rows `Label | sentence`). Live preview,
+   render to `build\clips`.
+4. **Clip Library** — every clip in `build\clips` with duration, treatment, verify score, source and
+   matched text. Preview the source range, set new In/Out, re-cut from source, re-verify, rename,
+   delete, add to timeline.
+5. **Timeline & Export** — edit decision list with drag reordering, per-act totals and runtime vs
+   the 20:00 target, duplicate-passage check, save/load project, import an existing `edsl*.json`,
+   assemble (stream-copy concat), optional master pass to −14 LUFS / −1.5 dBTP, SRT from clip cues.
+6. **Search & Cut** — fuzzy transcript search (instant) → **Locate (ASR)** (word-accurate timecodes
+   via Whisper; transcribes on demand when no transcript exists) → **Cut this clip** (locate → cut
+   → round-trip verify). Treatments: **A** full frame, **B** blur-fill (portrait footage), **C**
+   audio over a title card; optional 180° flip for upside-down phone footage.
 
 Whisper model/device is selectable per page (`medium`/`cuda` default; `small.en`, `large-v3`, …,
 `cpu`).
