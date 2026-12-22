@@ -223,9 +223,9 @@ class MainWindow(QMainWindow):
         self.cards_page = CardsPage(self)
         self.videos_page = VideosPage(self)
         self.download_page = DownloadPage(self)
-        # nav order: Import -> Videos -> Title Cards -> Clip Library -> Timeline -> Search & Cut
-        self.pages = [self.download_page, self.videos_page, self.cards_page, self.library_page,
-                      self.timeline, self.search_page]
+        # nav order: Import -> Videos -> Title Cards -> Search & Cut -> Clip Library -> Timeline
+        self.pages = [self.download_page, self.videos_page, self.cards_page, self.search_page,
+                      self.library_page, self.timeline]
         self.stack = QStackedWidget()
         for p in self.pages:
             self.stack.addWidget(p)
@@ -234,8 +234,8 @@ class MainWindow(QMainWindow):
         self.nav.setFixedWidth(172)
         self.nav.setObjectName("nav")
         self.nav.setIconSize(QSize(0, 0))
-        for label in ("Import & Download", "Videos & Transcripts", "Title Cards", "Clip Library",
-                      "Timeline & Export", "Search & Cut"):
+        for label in ("Import & Download", "Videos & Transcripts", "Title Cards", "Search & Cut",
+                      "Clip Library", "Timeline & Export"):
             self.nav.addItem(QListWidgetItem("  " + label))
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
         self.nav.setCurrentRow(0)
