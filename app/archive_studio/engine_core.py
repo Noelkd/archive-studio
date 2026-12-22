@@ -193,7 +193,8 @@ def _extract(mp4: str, wav: str, t0: float | None = None, t1: float | None = Non
 
 
 def _transcribe_wav(wav: str, offset: float, model_name: str, device: str,
-                    language: str = "en", prompt: str | None = None) -> list[dict]:
+                    language: str = "en", prompt: str | None = None,
+                    vad_filter: bool = False, vad_params: dict | None = None) -> list[dict]:
     import numpy as np
     import soundfile as sf
     a, sr = sf.read(wav, dtype="float32", always_2d=True)
@@ -202,6 +203,10 @@ def _transcribe_wav(wav: str, offset: float, model_name: str, device: str,
               no_repeat_ngram_size=3, compression_ratio_threshold=2.2)
     if prompt:
         kw["initial_prompt"] = prompt
+    if vad_filter:
+        kw["vad_filter"] = True
+        if vad_params:
+            kw["vad_parameters"] = vad_params
     segs, _ = get_model(model_name, device).transcribe(m, **kw)
     out = []
     for s in segs:

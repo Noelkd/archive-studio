@@ -133,6 +133,59 @@ class SettingsDialog(QDialog):
         form.addRow("", self.chk_keep_spk)
         v.addLayout(form)
 
+        # ---- VAD (voice activity detection)
+        v.addWidget(QLabel("<b>VAD — voice activity detection</b>"))
+        self.chk_vad = QCheckBox("Skip silence with a VAD filter (fewer hallucinated lines, faster on long "
+                                 "recordings; may clip very quiet speech)")
+        self.chk_vad.setChecked(st["vad_filter"])
+        v.addWidget(self.chk_vad)
+        vf = QFormLayout()
+        self.sp_vad_thr = QDoubleSpinBox()
+        self.sp_vad_thr.setRange(0.05, 0.95)
+        self.sp_vad_thr.setSingleStep(0.05)
+        self.sp_vad_thr.setDecimals(2)
+        self.sp_vad_thr.setValue(st["vad_threshold"])
+        self.sp_vad_thr.setToolTip("Speech probability threshold per audio frame; lower = more sensitive "
+                                   "(more quiet speech kept). Default 0.50")
+        vf.addRow("Speech threshold:", self.sp_vad_thr)
+        self.sp_vad_sil = QSpinBox()
+        self.sp_vad_sil.setRange(0, 15000)
+        self.sp_vad_sil.setSingleStep(100)
+        self.sp_vad_sil.setSuffix(" ms")
+        self.sp_vad_sil.setValue(st["vad_min_silence_ms"])
+        self.sp_vad_sil.setToolTip("Silences longer than this are cut before Whisper sees them. Default 2000 ms")
+        vf.addRow("Min silence to cut:", self.sp_vad_sil)
+        self.sp_vad_pad = QSpinBox()
+        self.sp_vad_pad.setRange(0, 2000)
+        self.sp_vad_pad.setSingleStep(50)
+        self.sp_vad_pad.setSuffix(" ms")
+        self.sp_vad_pad.setValue(st["vad_speech_pad_ms"])
+        self.sp_vad_pad.setToolTip("Audio kept before/after each speech region so word starts aren't clipped. "
+                                   "Default 400 ms")
+        vf.addRow("Speech padding:", self.sp_vad_pad)
+        self.sp_vad_min = QSpinBox()
+        self.sp_vad_min.setRange(0, 5000)
+        self.sp_vad_min.setSingleStep(50)
+        self.sp_vad_min.setSuffix(" ms")
+        self.sp_vad_min.setValue(st["vad_min_speech_ms"])
+        self.sp_vad_min.setToolTip("Sounds shorter than this are ignored as noise. Default 250 ms")
+        vf.addRow("Min speech burst:", self.sp_vad_min)
+        self.sp_vad_max = QDoubleSpinBox()
+        self.sp_vad_max.setRange(0.0, 300.0)
+        self.sp_vad_max.setDecimals(1)
+        self.sp_vad_max.setSingleStep(1.0)
+        self.sp_vad_max.setSuffix(" s (0 = no limit)")
+        self.sp_vad_max.setValue(st["vad_max_speech_s"])
+        self.sp_vad_max.setToolTip("Longest single speech region before the VAD splits it. 0 = no limit")
+        vf.addRow("Max speech segment:", self.sp_vad_max)
+        v.addLayout(vf)
+        self._vad_widgets = (self.sp_vad_thr, self.sp_vad_sil, self.sp_vad_pad, self.sp_vad_min, self.sp_vad_max)
+        self.chk_vad.toggled.connect(self._vad_toggle)
+        self._vad_toggle(self.chk_vad.isChecked())
+        v.addWidget(_hint("VAD runs on the audio before Whisper: silence is skipped, word timestamps stay "
+                          "correct. Changing any VAD setting changes the word cache key, and existing "
+                          "transcripts made with other VAD settings are flagged “made with other settings”."))
+
         if not self.diar_ok:
             note = QLabel("Speaker labels are unavailable here (" + self.diar_msg + "). Install the "
                           "diarization requirements to enable them.")
@@ -218,6 +271,10 @@ class SettingsDialog(QDialog):
         v.addStretch()
         self._check_hf(silent=True)
         return w
+
+    def _vad_toggle(self, on: bool):
+        for w in getattr(self, "_vad_widgets", ()):
+            w.setEnabled(bool(on))
 
     # ---- corrections table helpers
     def _add_corr_row(self, a: str = "", b: str = ""):
@@ -515,6 +572,12 @@ class SettingsDialog(QDialog):
             "diar_device": self.cmb_diar_dev.currentText(),
             "keep_speakers": self.chk_keep_spk.isChecked(),
             "corrections": self._corrections_value(),
+            "vad_filter": self.chk_vad.isChecked(),
+            "vad_threshold": float(self.sp_vad_thr.value()),
+            "vad_min_speech_ms": int(self.sp_vad_min.value()),
+            "vad_min_silence_ms": int(self.sp_vad_sil.value()),
+            "vad_speech_pad_ms": int(self.sp_vad_pad.value()),
+            "vad_max_speech_s": float(self.sp_vad_max.value()),
             "dl_quality": self.cmb_quality.currentData() or "1080",
             "dl_max": int(self.sp_max.value()),
             "dl_playlist": self.chk_playlist.isChecked(),

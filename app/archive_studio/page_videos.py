@@ -13,7 +13,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
+                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
                                QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange,
                                QTextEdit, QVBoxLayout, QWidget)
 
@@ -138,6 +138,79 @@ class TranscribeWithDialog(QDialog):
                 "speakers": speakers,
                 "num_speakers": self.cmb_count.currentData() if speakers else None,
                 "force": self.chk_force.isChecked()}
+
+
+class TranscriptVersionsDialog(QDialog):
+    """List / preview the saved versions of a transcript and restore one."""
+
+    def __init__(self, parent, v: dict):
+        super().__init__(parent)
+        self.setWindowTitle("Transcript versions — " + v["title"][:45])
+        self.setMinimumSize(780, 500)
+        self.chosen = None
+        versions = br.transcript_versions(v)
+        lay = QVBoxLayout(self)
+        hint = QLabel("Every hand-edit stores the previous text here. Restoring a version keeps the current "
+                      "text as a new version too.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#999;")
+        lay.addWidget(hint)
+        row = QHBoxLayout()
+        self.lst = QListWidget()
+        self.lst.setMaximumWidth(260)
+        for ver in versions:
+            it = QListWidgetItem(f"{ver['stamp']}    {ver['bytes']:,} B")
+            it.setData(Qt.UserRole, ver["path"])
+            self.lst.addItem(it)
+        self.lst.currentRowChanged.connect(self._show)
+        self.txt = QPlainTextEdit()
+        self.txt.setReadOnly(True)
+        self.txt.setStyleSheet("font-family:Consolas,monospace; font-size:10pt;")
+        row.addWidget(self.lst, 1)
+        row.addWidget(self.txt, 3)
+        lay.addLayout(row, 1)
+        self.btn_restore = QPushButton("Restore this version")
+        self.btn_restore.setEnabled(False)
+        self.btn_restore.clicked.connect(self._restore)
+        btn_folder = QPushButton("Open versions folder")
+        btn_folder.clicked.connect(lambda: br.open_folder(os.path.dirname(versions[0]["path"])
+                                                          if versions else None))
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.reject)
+        brow = QHBoxLayout()
+        brow.addWidget(self.btn_restore)
+        brow.addWidget(btn_folder)
+        brow.addStretch()
+        brow.addWidget(btn_close)
+        lay.addLayout(brow)
+        self._versions = versions
+        if versions:
+            self.lst.setCurrentRow(0)
+        else:
+            self.txt.setPlainText("No saved versions yet — they are created when you edit and save the transcript.")
+
+    def _show(self, row: int):
+        ok = 0 <= row < len(self._versions)
+        self.btn_restore.setEnabled(ok)
+        if ok:
+            p = self._versions[row]["path"]
+            try:
+                txt = open(p, encoding="utf-8", errors="replace").read()
+            except OSError as e:
+                txt = f"(could not read: {e})"
+            self.txt.setPlainText(txt)
+
+    def _restore(self):
+        row = self.lst.currentRow()
+        if not (0 <= row < len(self._versions)):
+            return
+        ver = self._versions[row]
+        if QMessageBox.question(self, "Restore version",
+                                f"Restore the transcript from {ver['stamp']}?\n\n"
+                                "The current text is kept as a new version first.") != QMessageBox.Yes:
+            return
+        self.chosen = ver["path"]
+        self.accept()
 
 
 class NameSpeakersDialog(QDialog):
@@ -321,11 +394,29 @@ class VideosPage(QWidget):
         self.txt.viewport().installEventFilter(self)
         self._tr_segments: list[dict] = []
         self._tr_ranges: list[tuple[int, int, dict]] = []
+        self._editing = False
+        self.btn_edit = QPushButton("Edit text")
+        self.btn_edit.setToolTip("Edit the transcript text by hand; saving keeps a version of the old text and "
+                                 "updates the paragraph timings")
+        self.btn_edit.setEnabled(False)
+        self.btn_edit.clicked.connect(self._toggle_edit)
+        self.btn_edit_cancel = QPushButton("Cancel edit")
+        self.btn_edit_cancel.setEnabled(False)
+        self.btn_edit_cancel.setVisible(False)
+        self.btn_edit_cancel.clicked.connect(self._cancel_edit)
+        self.btn_versions = QPushButton("Versions…")
+        self.btn_versions.setToolTip("View / restore earlier saved versions of this transcript")
+        self.btn_versions.setEnabled(False)
+        self.btn_versions.clicked.connect(self._show_versions)
 
         find_row = QHBoxLayout()
         find_row.addWidget(self.ed_find, 1)
         find_row.addWidget(btn_find)
-        find_row.addSpacing(14)
+        find_row.addSpacing(10)
+        find_row.addWidget(self.btn_edit)
+        find_row.addWidget(self.btn_edit_cancel)
+        find_row.addWidget(self.btn_versions)
+        find_row.addSpacing(10)
         find_row.addWidget(btn_send)
         tr_row = QHBoxLayout()
         tr_row.addWidget(self.btn_transcribe)
@@ -433,6 +524,8 @@ class VideosPage(QWidget):
         if not v:
             return
         changed = self._current is None or self._current["mp4"] != v["mp4"]
+        if changed and self._editing:
+            self._confirm_leave_edit()          # save or discard pending edits to the previous video
         self._current = v
         if changed or force:
             pr = v.get("probe", {})
@@ -481,7 +574,10 @@ class VideosPage(QWidget):
             self.lbl_tr.setText("Transcript — none yet")
             self.ed_find.setEnabled(False)
         self.txt.setExtraSelections([])
-        self.txt.viewport().setCursor(Qt.PointingHandCursor if self._tr_ranges else Qt.IBeamCursor)
+        self.btn_edit.setEnabled(bool(text))
+        self.btn_versions.setEnabled(bool(text))
+        self.txt.viewport().setCursor(Qt.PointingHandCursor
+                                      if (self._tr_ranges and not self._editing) else Qt.IBeamCursor)
 
     @staticmethod
     def _build_ranges(text: str, segs: list[dict]) -> list[tuple[int, int, dict]]:
@@ -509,7 +605,7 @@ class VideosPage(QWidget):
     # ---------------------------------------------------------------- click-to-seek in the transcript
     def eventFilter(self, obj, event):
         if (obj is self.txt.viewport() and event.type() == QEvent.MouseButtonRelease
-                and event.button() == Qt.LeftButton and self._tr_ranges):
+                and event.button() == Qt.LeftButton and self._tr_ranges and not self._editing):
             if not self.txt.textCursor().hasSelection():
                 cur = self.txt.cursorForPosition(event.pos())
                 self._jump_to_cursor(cur.position())
@@ -541,6 +637,108 @@ class VideosPage(QWidget):
         who = seg.get("speaker")
         self.win.status_msg(f"▶ {br.fmt_time(start)} — " + (f"{who}: " if who else "") +
                             (seg.get("text") or "")[:80])
+
+    # ---------------------------------------------------------------- edit text + versions
+    def _set_editing(self, on: bool):
+        self._editing = bool(on)
+        self.txt.setReadOnly(not on)
+        self.btn_edit.setText("Save changes" if on else "Edit text")
+        self.btn_edit_cancel.setVisible(on)
+        self.btn_edit_cancel.setEnabled(on)
+        self.txt.viewport().setCursor(Qt.IBeamCursor if on else
+                                      (Qt.PointingHandCursor if self._tr_ranges else Qt.IBeamCursor))
+
+    def _toggle_edit(self):
+        if self._editing:
+            self._save_edit()
+            return
+        v = self._current
+        if not v or not br.read_transcript(v):
+            return
+        # show the timed paragraph view so the paragraph count (=> timings) stays editable
+        self.txt.setPlainText(br.editable_transcript(v))
+        self._set_editing(True)
+        self.txt.setFocus()
+        self.win.status_msg("Editing transcript — change the text, then press “Save changes” "
+                            "(a version of the current text is kept; keep one blank line between paragraphs)")
+
+    def _cancel_edit(self):
+        if not self._editing:
+            return
+        self._set_editing(False)
+        if self._current:
+            self._show_transcript(self._current)
+        self.win.status_msg("Edit cancelled — transcript unchanged")
+
+    def _confirm_leave_edit(self):
+        """Leaving the video while editing: offer to save, otherwise discard."""
+        v = self._current
+        new = self.txt.toPlainText().strip()
+        old = br.editable_transcript(v).strip() if v else ""
+        if v and new and new != old:
+            if QMessageBox.question(self, "Save transcript edits?",
+                                    f"Save your edits to “{v['title'][:55]}” before switching videos?",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
+                self._save_edit()
+        self._set_editing(False)
+
+    def _save_edit(self) -> bool:
+        v = self._current
+        if not v:
+            self._set_editing(False)
+            return False
+        new_text = self.txt.toPlainText().replace("\r\n", "\n").strip()
+        old_text = br.editable_transcript(v).strip()        # what the editor was opened with
+        if not new_text:
+            QMessageBox.warning(self, "Cannot save", "The transcript cannot be empty.")
+            return False
+        if new_text == old_text:
+            self._set_editing(False)
+            self._show_transcript(v)
+            return True
+        plan = br.plan_transcript_edit(v, new_text)
+        if plan["segments"] and not plan["timing_ok"]:
+            if QMessageBox.question(
+                    self, "Paragraph count changed",
+                    f"The text now has {plan['paragraphs']} paragraphs but its timings have "
+                    f"{plan['segments']}.\n\nIf you save like this, click-a-paragraph-to-jump is switched "
+                    "off for this video until you re-transcribe (your text is kept, and the old text is "
+                    "stored as a version).\n\nSave anyway?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
+        try:
+            res = br.save_edited_transcript(v, new_text, self.win.log)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Could not save", str(e))
+            return False
+        self._set_editing(False)
+        self._show_transcript(v)
+        note = "timings updated" if res["timing_ok"] else "timings cleared — re-transcribe to restore click-to-jump"
+        msg = (f"Transcript saved · {res['paragraphs']} paragraphs · {note} · "
+               f"version {os.path.basename(res['version'])} kept")
+        self.win.status_msg(msg)
+        self.win.log(msg)
+        return True
+
+    def _show_versions(self):
+        v = self._current
+        if not v:
+            return
+        if self._editing:
+            self._cancel_edit()
+        dlg = TranscriptVersionsDialog(self, v)
+        if dlg.exec() != QDialog.Accepted or not dlg.chosen:
+            return
+        try:
+            res = br.restore_transcript_version(v, dlg.chosen, self.win.log)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Could not restore", str(e))
+            return
+        self._show_transcript(v)
+        msg = (f"Transcript restored from {os.path.basename(dlg.chosen)[:-4]} · "
+               + ("timings updated" if res["timing_ok"] else "timings cleared — re-transcribe to restore click-to-jump"))
+        self.win.status_msg(msg)
+        self.win.log(msg)
 
     # ---------------------------------------------------------------- transcript find/send
     def _find(self):

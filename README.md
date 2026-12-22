@@ -63,7 +63,11 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   `<name>.orig.txt`); the transcript header flags anything made with older settings. A plain
   transcript can get speakers without redoing the ASR: the button reads **Add speaker labels**
   (pyannote on the cached Whisper words — no re-transcription) and becomes **Name speakers…**
-  once labelled.
+  once labelled. **Edit text** lets you fix the wording by hand (one timed paragraph per
+  blank-line-separated block, so click-to-jump keeps working) — every save stores the previous
+  text under `Transcripts/.versions/<video>/` and **Versions…** lists, previews and restores
+  them; if a hand edit changes the paragraph count the timings are cleared (with a warning)
+  until the video is re-transcribed.
 - **Title Cards** — make 1080p title cards, quote beats and "what follows" tiles, with a live
   preview.
 - **Search & Cut** — type a phrase you remember; the app finds where it was said and cuts it
@@ -122,8 +126,11 @@ Not in git: `venv/`, `ffmpeg/ffmpeg*`, `build/`, caches, local settings — setu
   pages keep only their fields and action buttons. Tabs:
   **Transcription** (Whisper model, device `auto`/`cuda`/`cpu` with a live CUDA status line,
   language, prompt, speaker-label mode + device, keep-speaker-labels on re-transcribe,
-  Corrections & vocabulary find→replace list, Whisper models on this PC with cache status /
-  size / download / free-space line, Hugging Face sign-in check) · **Import & Download**
+  **VAD / voice activity detection**: filter on/off + speech threshold, min silence to cut,
+  speech padding, min speech burst, max speech segment — on by default, changing any of them
+  invalidates the word cache and flags old transcripts, Corrections & vocabulary find→replace
+  list, Whisper models on this PC with cache status / size / download / free-space line,
+  Hugging Face sign-in check) · **Import & Download**
   (quality, limit, playlist, subtitles, auto-transcribe) · **Editing defaults** (treatment
   auto/A/B/C, rotate 180°, add to timeline, verify clips) · **Title Cards** (default style,
   duration) · **Timeline & Export** (loudness pass + target LUFS, SRT, re-encode, target

@@ -133,6 +133,9 @@ SETTINGS_DEFAULTS = {
     "whisper_model": "medium", "whisper_device": "auto", "transcribe_mode": "speakers",
     "whisper_lang": "", "whisper_prompt": "", "diar_device": "auto",
     "keep_speakers": True, "corrections": [],
+    # VAD (voice activity detection) - skips silence before Whisper sees the audio
+    "vad_filter": True, "vad_threshold": 0.5, "vad_min_speech_ms": 250,
+    "vad_min_silence_ms": 2000, "vad_speech_pad_ms": 400, "vad_max_speech_s": 0.0,
     # import & download
     "dl_quality": "1080", "dl_max": 0, "dl_playlist": True, "dl_subs": True, "auto_transcribe": False,
     # editing defaults
@@ -189,6 +192,11 @@ def settings() -> dict:
         out["whisper_lang"] = ""
     if not (0 <= out["card_style"] <= 2):
         out["card_style"] = 0
+    out["vad_threshold"] = min(0.95, max(0.05, out["vad_threshold"]))
+    out["vad_min_speech_ms"] = min(5000, max(0, out["vad_min_speech_ms"]))
+    out["vad_min_silence_ms"] = min(15000, max(0, out["vad_min_silence_ms"]))
+    out["vad_speech_pad_ms"] = min(2000, max(0, out["vad_speech_pad_ms"]))
+    out["vad_max_speech_s"] = min(300.0, max(0.0, out["vad_max_speech_s"]))
     out["corrections"] = [[str(p[0]), str(p[1])] for p in out["corrections"]
                           if isinstance(p, (list, tuple)) and len(p) == 2 and str(p[0]).strip()]
     return out
@@ -307,6 +315,29 @@ def _effective_prompt() -> str:
         if b and b not in terms and b.lower() not in p.lower():
             terms.append(b)
     return (p + " " + ", ".join(terms)).strip()
+
+
+def vad_signature() -> dict | None:
+    """Current VAD settings as a JSON-safe dict, or None when the VAD filter is off."""
+    s = settings()
+    if not s["vad_filter"]:
+        return None
+    return {"filter": True, "threshold": round(float(s["vad_threshold"]), 3),
+            "min_speech_ms": int(s["vad_min_speech_ms"]),
+            "min_silence_ms": int(s["vad_min_silence_ms"]),
+            "pad_ms": int(s["vad_speech_pad_ms"]),
+            "max_speech_s": float(s["vad_max_speech_s"])}
+
+
+def _vad_params(sig: dict | None) -> dict | None:
+    """faster-whisper vad_parameters for a signature (max_speech_s 0 means no limit)."""
+    if not sig:
+        return None
+    return {"threshold": sig["threshold"],
+            "min_speech_duration_ms": sig["min_speech_ms"],
+            "min_silence_duration_ms": sig["min_silence_ms"],
+            "speech_pad_ms": sig["pad_ms"],
+            "max_speech_duration_s": float(sig["max_speech_s"]) if sig["max_speech_s"] > 0 else float("inf")}
 
 
 # --- Whisper model cache ------------------------------------------------------------------
@@ -816,16 +847,19 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
     st = settings()
     lang = st["whisper_lang"]
     prompt = _effective_prompt()                 # Prompt setting + correction targets as vocabulary
+    vsig = vad_signature()
     tag = slug(v["title"], 48)
     stem = _full_cache_name(tag)
     cache = os.path.join(ASR_DIR, stem + ".json")
     if os.path.exists(cache) and not force:
         words = read_json(cache, []) or []
     else:
-        log(f"Transcribing full audio: {v['title'][:60]} …" + ("  (ignoring cached words)" if force else ""))
+        log(f"Transcribing full audio: {v['title'][:60]} …" + ("  (ignoring cached words)" if force else "")
+            + ("  [VAD on]" if vsig else ""))
         wav = os.path.join(WAV_DIR, stem + ".wav")
         core._extract(v["mp4"], wav)
-        words = core._transcribe_wav(wav, 0.0, model, device, language=lang, prompt=prompt or None)
+        words = core._transcribe_wav(wav, 0.0, model, device, language=lang, prompt=prompt or None,
+                                     vad_filter=bool(vsig), vad_params=_vad_params(vsig))
         try:
             os.remove(wav)
         except OSError:
@@ -833,7 +867,7 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
         write_json(cache, words)
     corr = [list(p) for p in corrections()]
     asr = {"model": model, "language": lang, "prompt": st["whisper_prompt"],
-           "corrections": corr, "speakers": False}
+           "corrections": corr, "vad": vsig, "speakers": False}
     if write_txt and (force or not v.get("txt") or not os.path.exists(v["txt"])):
         sp = speaker_summary(v)
         if sp and sp.get("turns") and st["keep_speakers"]:
@@ -1904,17 +1938,25 @@ def transcript_stale(v: dict) -> tuple[bool, str]:
     if "corrections" in meta and [[str(a), str(b)] for a, b in corrections()] != [
             [str(p[0]), str(p[1])] for p in (meta.get("corrections") or [])]:
         diffs.append("corrections changed")
+    if "vad" in meta and meta.get("vad") != vad_signature():
+        diffs.append("VAD settings changed")
     if not diffs:
         return False, ""
     return True, ", ".join(diffs)
 
 
 def _full_cache_name(tag: str) -> str:
-    """Cache file stem for full-audio words; default English/no-prompt keeps the historical name."""
+    """Cache stem for full-audio words: keyed by language, effective prompt and VAD settings."""
     s = settings()
     lang, prompt = s["whisper_lang"], _effective_prompt()
-    suff = "" if (lang in ("", "en") and not prompt) else "_" + slug(f"{lang or 'auto'}_{prompt[:24]}", 20)
-    return f"{tag}__full{suff}"
+    parts: list[str] = []
+    if lang not in ("", "en") or prompt:
+        parts.append(slug(f"{lang or 'auto'}_{prompt[:24]}", 20))
+    vsig = vad_signature()
+    if vsig:
+        import hashlib
+        parts.append("vad" + hashlib.md5(json.dumps(vsig, sort_keys=True).encode()).hexdigest()[:6])
+    return f"{tag}__full" + (("_" + "_".join(parts)) if parts else "")
 
 
 def transcript_segments(v: dict) -> list[dict] | None:
@@ -1925,6 +1967,157 @@ def transcript_segments(v: dict) -> list[dict] | None:
     j = read_json(_segments_path(v))
     segs = j.get("segments") if isinstance(j, dict) else None
     return segs or None
+
+
+# ----------------------------------------------------------------------------- transcript editing + versions
+
+def _transcript_dir_of(v: dict) -> str:
+    t = v.get("txt")
+    if t:
+        return os.path.dirname(t)
+    td = _transcript_dirs(ROOT)
+    return td[0] if td else os.path.join(ROOT, "Transcripts")
+
+
+def transcript_versions(v: dict) -> list[dict]:
+    """Saved versions of this video's transcript, newest first (each save keeps the previous text)."""
+    stem = os.path.splitext(os.path.basename(v["mp4"]))[0]
+    d = os.path.join(_transcript_dir_of(v), ".versions", stem)
+    out = []
+    if os.path.isdir(d):
+        files = [f for f in os.listdir(d) if f.endswith(".txt")]
+        # newest first by modification time, then by name (handles same-second "-2" suffixes)
+        files.sort(key=lambda f: (os.path.getmtime(os.path.join(d, f)), f), reverse=True)
+        for f in files:
+            p = os.path.join(d, f)
+            out.append({"path": p, "stamp": f[:-4], "bytes": os.path.getsize(p)})
+    return out
+
+
+def _save_transcript_version(v: dict, text: str) -> str:
+    """Keep `text` as a timestamped version under Transcripts/.versions/<stem>/."""
+    stem = os.path.splitext(os.path.basename(v["mp4"]))[0]
+    d = os.path.join(_transcript_dir_of(v), ".versions", stem)
+    os.makedirs(d, exist_ok=True)
+    base = time.strftime("%Y%m%d-%H%M%S")
+    name, i = base, 1
+    while os.path.exists(os.path.join(d, name + ".txt")):
+        i += 1
+        name = f"{base}-{i}"
+    p = os.path.join(d, name + ".txt")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(text if text.endswith("\n") else text + "\n")
+    return p
+
+
+def _split_paragraphs(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"\n\s*\n", text.replace("\r\n", "\n").strip()) if p.strip()]
+
+
+_SPEAKER_PREFIX = re.compile(r"^([^:\n]{1,48}):\s+(.*)$", re.S)
+
+
+def editable_transcript(v: dict) -> str:
+    """Transcript formatted for hand-editing: one timed paragraph per segment (blank line between).
+
+    Plain transcripts are stored as a single block of text, so the editor shows the timed
+    paragraph view instead - editing then keeps the paragraph count (and the timings) intact.
+    """
+    segs = transcript_segments(v)
+    if segs:
+        return "\n\n".join((f"{s_['speaker']}: {s_['text']}" if s_.get("speaker") else s_["text"])
+                           for s_ in segs)
+    return (read_transcript(v) or "").strip()
+
+
+def plan_transcript_edit(v: dict, new_text: str) -> dict:
+    """What a hand edit would do: paragraph counts and whether timings still line up."""
+    segs = transcript_segments(v) or []
+    paras = _split_paragraphs(new_text)
+    return {"paragraphs": len(paras), "segments": len(segs),
+            "timing_ok": (not segs) or len(paras) == len(segs)}
+
+
+def save_edited_transcript(v: dict, new_text: str, log=None) -> dict:
+    """Save hand-edited transcript text; the previous text is kept as a version.
+
+    When the paragraph count still matches the timed segments, each paragraph's text (and speaker
+    prefix, if the line has one) is written back into the speaker / timings sidecars so
+    click-to-seek keeps working. When the paragraph count changed, the segments are cleared
+    (timings need a re-transcribe) while the speaker list is kept.
+    """
+    log = log or (lambda s: None)
+    tpath = v.get("txt")
+    if not tpath or not os.path.exists(tpath):
+        raise RuntimeError("This video has no transcript to edit yet.")
+    old = open(tpath, encoding="utf-8", errors="replace").read()
+    clean = new_text.replace("\r\n", "\n").strip()
+    if not clean:
+        raise RuntimeError("The transcript cannot be empty.")
+    ver = _save_transcript_version(v, old)            # keep the previous text
+    with open(tpath, "w", encoding="utf-8") as fh:
+        fh.write(clean + "\n")
+    v["txt"] = tpath
+    v["has_transcript"] = True
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+    paras = _split_paragraphs(clean)
+    segs = transcript_segments(v) or []
+    sp = speaker_summary(v)
+    asr = transcript_asr_meta(v)
+    timing_ok = (not segs) or len(paras) == len(segs)
+    if segs and timing_ok:
+        new_segs = []
+        for seg, para in zip(segs, paras):
+            m = _SPEAKER_PREFIX.match(para)
+            s2 = dict(seg)
+            if seg.get("speaker"):
+                if m:
+                    s2["speaker"] = m.group(1).strip()
+                    s2["text"] = m.group(2).strip()
+                else:
+                    s2["text"] = para
+            else:
+                s2["text"] = para
+            new_segs.append(s2)
+        if sp:
+            meta = dict(sp)
+            meta["segments"] = new_segs
+            meta["edited"] = ts
+            meta["transcript"] = tpath
+            labels: list[str] = []
+            for s2 in new_segs:
+                lab = s2.get("speaker")
+                if lab and lab not in labels:
+                    labels.append(lab)
+            old_by = {x["label"]: x for x in meta.get("speakers", [])}
+            meta["speakers"] = [old_by.get(l, {"label": l, "raw": l, "talk": 0.0, "share": 0.0, "words": 0})
+                                for l in labels]
+            meta["speaker_count"] = len(meta["speakers"])
+            write_json(_speakers_path(v), meta)
+        seg_doc = {"title": v["title"], "mp4": v["mp4"], "source": "edited", "edited": ts,
+                   "segments": new_segs}
+        if asr:
+            seg_doc["asr"] = asr
+        write_json(_segments_path(v), seg_doc)
+    elif segs and not timing_ok:
+        if sp:
+            meta = dict(sp)
+            meta["segments"] = []
+            meta["edited"] = ts
+            write_json(_speakers_path(v), meta)
+        seg_doc = {"title": v["title"], "mp4": v["mp4"], "source": "edited", "edited": ts, "segments": []}
+        if asr:
+            seg_doc["asr"] = asr
+        write_json(_segments_path(v), seg_doc)
+    log(f"Transcript saved by hand (version {os.path.basename(ver)} kept; "
+        + ("timings updated" if timing_ok else "paragraph count changed — timings cleared") + ")")
+    return {"version": ver, "timing_ok": timing_ok, "paragraphs": len(paras), "segments": len(segs)}
+
+
+def restore_transcript_version(v: dict, version_path: str, log=None) -> dict:
+    """Make an earlier version current again (the current text is kept as a version first)."""
+    text = open(version_path, encoding="utf-8", errors="replace").read()
+    return save_edited_transcript(v, text, log)
 
 
 def _paragraphs_from_words(words: list[dict], gap: float = 1.0, max_len: float = 18.0) -> list[dict]:
@@ -2056,7 +2249,8 @@ def _label_with_turns(v: dict, words: list[dict], turns: list[dict], dur: float,
     _s = settings()
     save_segments(v, segs, asr={"model": model, "language": _s["whisper_lang"],
                                 "prompt": _s["whisper_prompt"], "speakers": True,
-                                "corrections": [list(p_) for p_ in corrections()]})
+                                "corrections": [list(p_) for p_ in corrections()],
+                                "vad": vad_signature()})
     return meta, segs, len(segs)
 
 
