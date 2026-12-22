@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install import-time deps for the engine/bridge
+        run: python -m pip install --upgrade pip pillow numpy
+      - name: Byte-compile the app
+        run: python -m compileall -q app
+      - name: Import engine + bridge (no GUI, no torch required)
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, "app")
+          from archive_studio import engine_core, bridge
+          assert hasattr(bridge, "set_root") and hasattr(bridge, "diarize_video")
+          assert hasattr(engine_core, "norm_words") and hasattr(engine_core, "align")
+          print("engine + bridge import OK")
+          PY
+      - name: Check that no absolute developer paths leaked into the code
+        run: |
+          if grep -rnE "D:\\\\[A-Za-z]" app --include="*.py"; then
+            echo "hard-coded Windows path found in app/"; exit 1
+          fi
+          echo "no hard-coded paths"

@@ -1,0 +1,18 @@
+# Archive Studio - core runtime (Python 3.11)
+#   pip install -r requirements.txt
+# Speaker labelling additionally needs requirements-diarization.txt (PyTorch CUDA + pyannote).
+
+PySide6-Essentials==6.12.1
+PySide6-Addons==6.12.1
+pillow==13.0.0
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+soundfile==0.14.0
+numpy==2.4.6
+PyYAML==6.0.5
+yt-dlp==2026.12.12
+
+# CUDA libraries for faster-whisper on GPU (Windows / Linux x86_64 wheel)
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cudnn-cu12==9.29.0.40
+nvidia-cuda-nvrtc-cu12==12.9.86

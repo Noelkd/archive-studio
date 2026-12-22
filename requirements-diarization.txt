@@ -1,0 +1,9 @@
+# Archive Studio - optional speaker diarization (pyannote.audio)
+#   pip install -r requirements-diarization.txt
+# The CUDA build of PyTorch comes from the PyTorch index; CPU-only machines can drop the
+# --extra-index-url line (or use +cpu wheels) and diarization will run on the CPU.
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+torch==2.11.0+cu128
+torchaudio==2.11.0+cu128
+pyannote-audio==4.2.0

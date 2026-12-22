@@ -1,0 +1,467 @@
+"""page_videos.py - merged Sources + Transcripts screen.
+
+Left: every video in the workspace (multi-select table with date, duration, resolution,
+transcript state, speaker count).
+Right: live preview + range-cut controls for the current video on top, its transcript (search,
+transcribe with/without speaker labels, speaker naming, send selection to Search & Cut) below.
+"""
+from __future__ import annotations
+
+import os
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QTextCursor
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
+                               QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget,
+                               QTableWidgetItem, QTableWidgetSelectionRange, QVBoxLayout, QWidget)
+
+from . import bridge as br
+from .page_search import TREATMENTS
+from .player import VideoPlayer
+
+MODES = [("Text only", False), ("Text + speaker labels", True)]
+
+
+class NameSpeakersDialog(QDialog):
+    """Assign a real name to each detected speaker of one video."""
+
+    def __init__(self, meta: dict, known: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Name speakers")
+        self.setMinimumWidth(720)
+        self.mapping: dict[str, str] = {}
+        self.combos: list[tuple[str, QComboBox]] = []
+        segs = meta.get("segments", [])
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"{meta.get('title', '')[:80]}\n"
+                             "Pick an existing name or type a new one. Blank keeps the SPEAKER_n label."))
+        form = QFormLayout()
+        for sp in meta.get("speakers", []):
+            lab = sp["label"]
+            sample = next((s["text"] for s in segs if s.get("speaker") == lab), "")
+            head = QLabel(f"<b>{lab}</b> — {sp.get('share', 0)}% of talk, {sp.get('words', 0)} words"
+                          f"<br><span style='color:#999'>{sample[:110]}{'…' if len(sample) > 110 else ''}</span>")
+            head.setWordWrap(True)
+            cb = QComboBox()
+            cb.setEditable(True)
+            cb.addItems([""] + known)
+            cb.setCurrentText(lab)
+            self.combos.append((lab, cb))
+            form.addRow(head, cb)
+        lay.addLayout(form)
+        btns = QHBoxLayout()
+        btns.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("Apply names")
+        ok.setObjectName("primary")
+        ok.setDefault(True)
+        ok.clicked.connect(self._accept)
+        btns.addWidget(cancel)
+        btns.addWidget(ok)
+        lay.addLayout(btns)
+
+    def _accept(self):
+        self.mapping = {}
+        for lab, cb in self.combos:
+            new = cb.currentText().strip()
+            if new and new != lab:
+                self.mapping[lab] = new
+        self.accept()
+
+
+class VideosPage(QWidget):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.videos: list[dict] = []
+        self.filtered: list[dict] = []
+        self._current: dict | None = None
+        self._loading_row = False
+
+        # ------------------------------------------------------------ header row
+        self.ed_filter = QLineEdit()
+        self.ed_filter.setPlaceholderText("filter by title or date…")
+        self.ed_filter.textChanged.connect(self._apply_filter)
+        self.lbl = QLabel("")
+        self.lbl.setStyleSheet("color:#999;")
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Videos:"))
+        top.addWidget(self.ed_filter, 1)
+        top.addWidget(self.lbl)
+
+        # ------------------------------------------------------------ left: video table
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["Date", "Title", "Dur", "Transcript"])
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        for c, w in ((0, 84), (2, 62), (3, 142)):
+            self.tbl.setColumnWidth(c, w)
+        self.tbl.itemSelectionChanged.connect(self._selected)
+        self.tbl.setToolTip("Title cell shows date, duration and resolution on hover")
+        self.lbl_multi = QLabel("Ctrl/Shift-click rows to select several videos for transcription.")
+        self.lbl_multi.setStyleSheet("color:#777; font-size:8.5pt;")
+        left = QWidget()
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.addWidget(self.tbl, 1)
+        lv.addWidget(self.lbl_multi)
+
+        # ------------------------------------------------------------ right-top: preview + cut
+        self.lbl_title = QLabel("—")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet("font-weight:600;")
+        self.player = VideoPlayer()
+        self.player.setMinimumHeight(180)
+
+        self.sp_t0 = QDoubleSpinBox()
+        self.sp_t1 = QDoubleSpinBox()
+        for sp in (self.sp_t0, self.sp_t1):
+            sp.setDecimals(2)
+            sp.setRange(0, 100000)
+            sp.setSuffix(" s")
+        b_in = QPushButton("In = playhead")
+        b_out = QPushButton("Out = playhead")
+        b_in.clicked.connect(lambda: self.sp_t0.setValue(self.player.position()))
+        b_out.clicked.connect(lambda: self.sp_t1.setValue(self.player.position()))
+        cut_row1 = QHBoxLayout()
+        cut_row1.addWidget(QLabel("In:"))
+        cut_row1.addWidget(self.sp_t0)
+        cut_row1.addWidget(QLabel("Out:"))
+        cut_row1.addWidget(self.sp_t1)
+        cut_row1.addWidget(b_in)
+        cut_row1.addWidget(b_out)
+        cut_row1.addStretch()
+
+        self.ed_name = QLineEdit()
+        self.ed_name.setPlaceholderText("clip name")
+        self.cmb_treat = QComboBox()
+        for label, _ in TREATMENTS:
+            self.cmb_treat.addItem(label)
+        self.chk_flip = QCheckBox("Rotate 180°")
+        self.btn_cut = QPushButton("Cut range → clip")
+        self.btn_cut.setObjectName("primary")
+        self.btn_cut.clicked.connect(self._cut)
+        cut_row2 = QHBoxLayout()
+        cut_row2.addWidget(QLabel("Clip name:"))
+        cut_row2.addWidget(self.ed_name, 1)
+        cut_row2.addWidget(self.cmb_treat, 1)
+        cut_row2.addWidget(self.chk_flip)
+        cut_row2.addWidget(self.btn_cut)
+
+        top_right = QWidget()
+        trv = QVBoxLayout(top_right)
+        trv.setContentsMargins(0, 0, 0, 0)
+        trv.addWidget(self.lbl_title)
+        trv.addWidget(self.player, 1)
+        trv.addLayout(cut_row1)
+        trv.addLayout(cut_row2)
+
+        # ------------------------------------------------------------ right-bottom: transcript
+        self.lbl_tr = QLabel("Select a video")
+        self.lbl_tr.setWordWrap(True)
+        self.lbl_tr.setStyleSheet("color:#bbb;")
+        self.ed_find = QLineEdit()
+        self.ed_find.setPlaceholderText("find in transcript…")
+        self.ed_find.returnPressed.connect(self._find)
+        btn_find = QPushButton("Find")
+        btn_find.clicked.connect(self._find)
+        btn_send = QPushButton("Send selection → Search & Cut")
+        btn_send.clicked.connect(self._send)
+
+        self.cmb_model = QComboBox()
+        self.cmb_model.addItems(["medium", "small.en", "large-v3", "large-v2", "base.en"])
+        self.cmb_device = QComboBox()
+        self.cmb_device.addItems(["cuda", "cpu"])
+        diar_ok, diar_msg = br.diarization_status()
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItems([m[0] for m in MODES])
+        self.cmb_mode.setCurrentIndex(1 if diar_ok else 0)
+        self.cmb_mode.setEnabled(diar_ok)
+        self.cmb_mode.setToolTip(
+            ("Speaker labels use pyannote (" + diar_msg + ") — applied on top of the Whisper words")
+            if diar_ok else "Speaker labels need pyannote.audio + torch in the venv: " + diar_msg)
+        self.btn_transcribe = QPushButton("Transcribe selected")
+        self.btn_transcribe.setToolTip("Transcribe the selected video(s) — Ctrl/Shift-click rows to pick several")
+        self.btn_transcribe.clicked.connect(self._transcribe)
+        self.btn_missing = QPushButton("Transcribe all missing")
+        self.btn_missing.setToolTip("Transcribe every video in this archive that has no transcript yet")
+        self.btn_missing.clicked.connect(self._transcribe_missing)
+        self.btn_names = QPushButton("Name speakers…")
+        self.btn_names.setToolTip("Rename SPEAKER_1 / SPEAKER_2 … to real names in the transcript")
+        self.btn_names.setEnabled(False)
+        self.btn_names.clicked.connect(self._name_speakers)
+
+        self.txt = QPlainTextEdit()
+        self.txt.setReadOnly(True)
+        self.txt.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.txt.setStyleSheet("font-family:Consolas,monospace; font-size:10pt;")
+
+        find_row = QHBoxLayout()
+        find_row.addWidget(self.ed_find, 1)
+        find_row.addWidget(btn_find)
+        find_row.addSpacing(14)
+        find_row.addWidget(btn_send)
+        tr_row = QHBoxLayout()
+        tr_row.addWidget(QLabel("Whisper:"))
+        tr_row.addWidget(self.cmb_model)
+        tr_row.addWidget(self.cmb_device)
+        tr_row.addSpacing(8)
+        tr_row.addWidget(QLabel("Mode:"))
+        tr_row.addWidget(self.cmb_mode)
+        tr_row.addWidget(self.btn_transcribe)
+        tr_row.addWidget(self.btn_missing)
+        tr_row.addWidget(self.btn_names)
+        tr_row.addStretch()
+
+        bottom_right = QWidget()
+        brv = QVBoxLayout(bottom_right)
+        brv.setContentsMargins(0, 0, 0, 0)
+        brv.addWidget(self.lbl_tr)
+        brv.addLayout(find_row)
+        brv.addLayout(tr_row)
+        brv.addWidget(self.txt, 1)
+
+        vr = QSplitter(Qt.Vertical)
+        vr.addWidget(top_right)
+        vr.addWidget(bottom_right)
+        vr.setStretchFactor(0, 1)
+        vr.setStretchFactor(1, 1)
+        vr.setSizes([400, 340])
+
+        split = QSplitter(Qt.Horizontal)
+        split.addWidget(left)
+        split.addWidget(vr)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 5)
+        split.setSizes([500, 940])
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(top)
+        lay.addWidget(split, 1)
+
+    # ---------------------------------------------------------------- list data
+    def set_videos(self, videos: list[dict]):
+        cur_mp4 = self._current["mp4"] if self._current else None
+        sel_mp4 = {v["mp4"] for v in self.selected_videos()}
+        self.videos = videos
+        n_tr = sum(1 for v in videos if v.get("has_transcript"))
+        self.lbl.setText(f"{len(videos)} video(s), {n_tr} with transcript")
+        self._apply_filter(reselect=(cur_mp4, sel_mp4))
+
+    def _apply_filter(self, reselect=None):
+        f = self.ed_filter.text().strip().lower()
+        self.filtered = [v for v in self.videos if not f or f in v["title"].lower() or f in v["date"]]
+        cur_mp4, sel_mp4 = reselect if reselect else (
+            (self._current["mp4"] if self._current else None), {v["mp4"] for v in self.selected_videos()})
+        self._loading_row = True
+        self.tbl.setRowCount(len(self.filtered))
+        for r, v in enumerate(self.filtered):
+            pr = v.get("probe", {})
+            res = f"{pr.get('w')}×{pr.get('h')} @{pr.get('fps')} fps" if pr.get("w") else "…"
+            dur = br.fmt_time(pr.get("dur")) if pr else "…"
+            tr = v.get("tr_chars") or ("transcript" if v.get("has_transcript") else "none")
+            vals = [v["date"], v["title"], dur, tr]
+            for k, val in enumerate(vals):
+                it = QTableWidgetItem(str(val))
+                if k == 1:
+                    it.setToolTip(f"[{v['id']}] {v['date']} — {v['title']}\n{res} · {dur}")
+                if k == 3 and not v.get("has_transcript"):
+                    it.setForeground(Qt.darkYellow)
+                self.tbl.setItem(r, k, it)
+        self._loading_row = False
+        # restore selection (multi-select aware) and current row
+        scroll = self.tbl.verticalScrollBar().value()
+        target = next((r for r, v in enumerate(self.filtered) if v["mp4"] == cur_mp4), None)
+        self._loading_row = True
+        if target is not None:
+            self.tbl.setCurrentCell(target, 0)
+        for r, v in enumerate(self.filtered):
+            if v["mp4"] in sel_mp4:
+                self.tbl.setRangeSelected(QTableWidgetSelectionRange(r, 0, r, 3), True)
+        self._loading_row = False
+        self.tbl.verticalScrollBar().setValue(scroll)
+        self._selected(force=True)
+
+    def current_video(self) -> dict | None:
+        r = self.tbl.currentRow()
+        return self.filtered[r] if 0 <= r < len(self.filtered) else None
+
+    def selected_videos(self) -> list[dict]:
+        rows = sorted({i.row() for i in self.tbl.selectedIndexes()})
+        out = [self.filtered[r] for r in rows if 0 <= r < len(self.filtered)]
+        if not out:
+            v = self.current_video()
+            if v:
+                out = [v]
+        return out
+
+    def goto(self, video: dict):
+        for r, v in enumerate(self.filtered):
+            if v["id"] == video["id"] and v["mp4"] == video["mp4"]:
+                self.tbl.setCurrentCell(r, 0)
+                self.tbl.selectRow(r)
+                return
+
+    # ---------------------------------------------------------------- selection
+    def _selected(self, force: bool = False):
+        if self._loading_row:
+            return
+        v = self.current_video()
+        if not v:
+            return
+        changed = self._current is None or self._current["mp4"] != v["mp4"]
+        self._current = v
+        if changed or force:
+            pr = v.get("probe", {})
+            self.lbl_title.setText(f"[{v['id']}] {v['date']} — {v['title']}\n{pr.get('w')}×{pr.get('h')}, "
+                                   f"{br.fmt_time(pr.get('dur'))}, {pr.get('fps')} fps, {pr.get('vcodec')}")
+            self.player.player.stop()
+            self.player.load(v["mp4"], start=0)
+            self.ed_name.setText(f"{self.win.next_clip_order():03d}_{br.slug(v['title'], 36)}")
+            self.sp_t0.setValue(0.0)
+            self.sp_t1.setValue(min(10.0, float(pr.get("dur") or 10.0)))
+            self.cmb_treat.setCurrentIndex(1 if (pr.get("h") or 0) > (pr.get("w") or 0) else 0)
+        self._show_transcript(v)
+
+    def _show_transcript(self, v: dict):
+        text = br.read_transcript(v)
+        sp = br.speaker_summary(v)
+        sp_txt = ("   ·   " + ", ".join(f"{s['label']} {s['share']}%" for s in sp["speakers"])) if sp else ""
+        self.btn_names.setEnabled(bool(sp))
+        if text:
+            self.txt.setPlainText(text)
+            self.lbl_tr.setText(f"Transcript — {len(text):,} chars" + sp_txt)
+            self.ed_find.setEnabled(True)
+        else:
+            self.txt.setPlainText("No transcript for this video yet.\n\n"
+                                  "Press “Transcribe selected” (Mode: Text only or Text + speaker labels) — "
+                                  "or go to Search & Cut and press “Locate (ASR)”: both transcribe on demand.")
+            self.lbl_tr.setText("Transcript — none yet")
+            self.ed_find.setEnabled(False)
+
+    # ---------------------------------------------------------------- transcript find/send
+    def _find(self):
+        q = self.ed_find.text().strip()
+        if not q or not self.ed_find.isEnabled():
+            return
+        if not self.txt.find(q):
+            cur = self.txt.textCursor()
+            cur.movePosition(QTextCursor.Start)
+            self.txt.setTextCursor(cur)
+            self.txt.find(q)
+
+    def _send(self):
+        if not self._current or not br.read_transcript(self._current):
+            return
+        cur = self.txt.textCursor()
+        text = cur.selectedText().replace("\u2029", " ").strip()
+        if not text:
+            cur.select(QTextCursor.LineUnderCursor)
+            text = cur.selectedText().strip()
+        if not text:
+            return
+        text = " ".join(text.split())[:110]
+        self.win.goto_search(text)
+
+    # ---------------------------------------------------------------- cut a range
+    def _cut(self):
+        v = self.current_video()
+        if not v:
+            return
+        t0, t1 = self.sp_t0.value(), self.sp_t1.value()
+        if t1 - t0 < 0.3:
+            QMessageBox.warning(self, "Bad range", "Out must be at least 0.3 s after In.")
+            return
+        name = self.ed_name.text().strip() or f"{self.win.next_clip_order():03d}_{br.slug(v['title'], 36)}"
+        if os.path.exists(br.clip_path(name)):
+            if QMessageBox.question(self, "Overwrite?", f"{name}.mp4 exists. Overwrite?") != QMessageBox.Yes:
+                return
+        treat = TREATMENTS[self.cmb_treat.currentIndex()][1]
+        self.win.run_task(f"Cutting range from {v['title'][:40]}", br.cut_range_clip, self._cut_done,
+                          v, t0, t1, name, treat, self.chk_flip.isChecked())
+
+    def _cut_done(self, meta):
+        self.win.refresh_library()
+        self.win.log(f"Range clip ready: {meta['clip']} ({meta['dur']}s)")
+        self.win.status_msg(f"✓ {os.path.basename(meta['clip'])}  {meta['dur']}s")
+        self.player.load(meta["clip"], autoplay=True)
+
+    # ---------------------------------------------------------------- transcribe (multi)
+    def _transcribe(self):
+        vids = self.selected_videos()
+        if not vids:
+            QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
+            return
+        speakers = MODES[self.cmb_mode.currentIndex()][1]
+        have = [v for v in vids if v.get("has_transcript")]
+        if speakers and have:
+            if QMessageBox.question(self, "Re-run with speaker labels?",
+                                    f"{len(have)} of {len(vids)} selected video(s) already have a transcript.\n"
+                                    "They will be re-labelled with speakers (original kept once as <name>.orig.txt).\n\n"
+                                    "Continue?") != QMessageBox.Yes:
+                return
+        label = "Transcribing" if len(vids) == 1 else f"Transcribing {len(vids)} videos"
+        if len(vids) == 1:
+            label += f": {vids[0]['title'][:40]}"
+        self.win.run_task(label, self._batch_job, self._transcribed, vids,
+                          self.cmb_model.currentText(), self.cmb_device.currentText(), speakers,
+                          on_progress=self._progress)
+
+    def _transcribe_missing(self):
+        vids = [v for v in self.filtered if not v.get("has_transcript")]
+        if not vids:
+            QMessageBox.information(self, "Nothing missing", "Every video shown already has a transcript.")
+            return
+        if QMessageBox.question(self, "Transcribe all missing",
+                                f"Transcribe {len(vids)} video(s) that have no transcript yet?") != QMessageBox.Yes:
+            return
+        speakers = MODES[self.cmb_mode.currentIndex()][1]
+        self.win.run_task(f"Transcribing {len(vids)} videos", self._batch_job, self._transcribed, vids,
+                          self.cmb_model.currentText(), self.cmb_device.currentText(), speakers,
+                          on_progress=self._progress)
+
+    @staticmethod
+    def _batch_job(vids, model, device, speakers, log=None, progress=None):
+        return br.transcribe_many(vids, model, device, speakers, log, progress)
+
+    def _progress(self, d: dict):
+        self.win.status_msg(f"Transcribing {d.get('index')}/{d.get('total')}: {d.get('title', '')[:60]}")
+
+    def _transcribed(self, results):
+        if isinstance(results, dict):
+            results = [results]
+        spk = [r for r in results if r.get("speakers")]
+        msg = f"Transcribed {len(results)} video(s)"
+        if spk:
+            msg += " · speakers: " + "; ".join(
+                f"{r['title'][:28]} = {', '.join(s['label'] + ' ' + str(s['share']) + '%' for s in r['speakers'])}"
+                for r in spk[:4])
+        self.win.log(msg)
+        self.win.reload_sources()
+        self.win.status_msg(msg)
+
+    # ---------------------------------------------------------------- speaker naming
+    def _name_speakers(self):
+        v = self._current
+        if not v:
+            return
+        meta = br.speaker_summary(v)
+        if not meta:
+            QMessageBox.information(self, "No speakers", "Transcribe this video with “Text + speaker labels” first.")
+            return
+        dlg = NameSpeakersDialog(meta, br.known_speaker_names(), self)
+        if dlg.exec() != QDialog.Accepted or not dlg.mapping:
+            return
+        try:
+            br.rename_speakers(v, dlg.mapping, self.win.log)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Could not rename", str(e))
+            return
+        self.win.status_msg("Speaker names: " + ", ".join(f"{k} → {n}" for k, n in dlg.mapping.items()))
+        self.win.reload_sources()

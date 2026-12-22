@@ -1,0 +1,32 @@
+# --- local runtime environment (recreate with scripts/setup.ps1) ---
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+
+# --- bundled binaries are fetched by setup, not committed ---
+ffmpeg/*.exe
+ffmpeg/*.dll
+ffmpeg/*.zip
+ffmpeg/**/*.exe
+
+# --- user / workspace data ---
+build/
+*.log
+*.tmp
+*.bak
+*.orig.txt
+.env
+config.json
+secrets/
+
+# --- editors / OS ---
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

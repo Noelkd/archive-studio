@@ -1,0 +1,1593 @@
+"""bridge.py - generic video-archive engine for Archive Studio.
+
+Uses the bundled engine_core.py (fuzzy transcript search, Whisper word alignment, ffmpeg
+cutting) and adds treatment-aware cutting, title cards, assembly, loudness, SRT, archive
+creation and yt-dlp downloading. Everything ships inside the Archive Studio folder.
+
+The workspace is chosen at runtime: an archive folder (all top-level *.mp4 + optional
+Transcripts/ folder) or a single video file. Nothing is hard-coded to one project.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+
+from PIL import Image, ImageDraw, ImageFont
+
+APP_NAME = "Archive Studio"
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # .../tools/app
+_APP_PARENT = os.path.dirname(APP_DIR)                                    # .../tools
+_BUNDLED_FFMPEG = os.path.join(_APP_PARENT, "ffmpeg", "ffmpeg.exe")
+_BUNDLED_FFPROBE = os.path.join(_APP_PARENT, "ffmpeg", "ffprobe.exe")
+CONFIG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP_NAME)
+CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+FONT_DIR = r"C:\Windows\Fonts"
+AMBER = (224, 160, 48)
+
+# runtime workspace state (set by set_root)
+ROOT: str | None = None
+SINGLE: str | None = None
+BUILD = CLIPS = STUDIO = CARDS_DIR = PROJECTS = None
+FFMPEG = _BUNDLED_FFMPEG
+FFPROBE = _BUNDLED_FFPROBE
+INDEX = ASR_DIR = WAV_DIR = None
+_VIDEOS: list[dict] = []
+_TR_LOCK = {"ok": False}
+
+from . import engine_core as core
+
+# CUDA libraries installed by pip into this venv's site-packages (cublas / cudnn / nvrtc) must be
+# visible to ctranslate2 (faster-whisper) - prepend their bin dirs to PATH before any model loads.
+for _sub in ("cublas", "cudnn", "cuda_nvrtc"):
+    _p = os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", _sub, "bin")
+    if os.path.isdir(_p):
+        if _p not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
+        try:
+            os.add_dll_directory(_p)
+        except (AttributeError, OSError):
+            pass
+
+_core_models: dict = {}
+
+
+def _get_model(name: str, device: str):
+    key = (name, device)
+    if key not in _core_models:
+        from faster_whisper import WhisperModel
+        kw = dict(device=device, compute_type="float16" if device == "cuda" else "int8",
+                  local_files_only=True)
+        if device != "cuda":
+            kw["cpu_threads"] = 8
+        _core_models[key] = WhisperModel(name, **kw)
+    return _core_models[key]
+
+
+core.get_model = _get_model  # lets the UI switch model/device without a restart
+
+
+# ----------------------------------------------------------------------------- config
+
+def load_config() -> dict:
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            return json.load(fh) or {}
+    except Exception:
+        return {}
+
+
+def save_config(cfg: dict):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=1)
+
+
+def last_target() -> dict | None:
+    cfg = load_config()
+    root, single = cfg.get("root"), cfg.get("single")
+    if single and os.path.exists(single):
+        return {"root": os.path.dirname(single), "single": single}
+    if root and os.path.isdir(root):
+        return {"root": root, "single": None}
+    for r in cfg.get("recent", []):
+        if isinstance(r, str) and os.path.isdir(r):
+            return {"root": r, "single": None}
+    return None
+
+
+def recent_folders() -> list[str]:
+    return [r for r in load_config().get("recent", []) if isinstance(r, str) and os.path.isdir(r)]
+
+
+def _resolve_ffmpeg(root: str | None) -> tuple[str, str]:
+    cfg = load_config()
+    candidates = []
+    if cfg.get("ffmpeg") and os.path.exists(cfg["ffmpeg"]):
+        d = os.path.dirname(cfg["ffmpeg"])
+        candidates.append((cfg["ffmpeg"], os.path.join(d, "ffprobe.exe")))
+    if root:
+        candidates.append((os.path.join(root, "tools", "ffmpeg", "ffmpeg.exe"),
+                           os.path.join(root, "tools", "ffmpeg", "ffprobe.exe")))
+    candidates.insert(1, (_BUNDLED_FFMPEG, _BUNDLED_FFPROBE))   # the app's own bundled ffmpeg
+    w = shutil.which("ffmpeg")
+    if w:
+        candidates.append((w, os.path.join(os.path.dirname(w), "ffprobe.exe")))
+    for f, p in candidates:
+        if os.path.exists(f) and os.path.exists(p):
+            return f, p
+    raise RuntimeError("ffmpeg/ffprobe not found. Put ffmpeg.exe and ffprobe.exe in the app's "
+                       "ffmpeg folder (next to the app), or set 'ffmpeg' in " + CONFIG_PATH)
+
+
+# ----------------------------------------------------------------------------- workspace
+
+def set_root(root: str, single: str | None = None, log=None) -> None:
+    """Point the app at an archive folder or a single video file."""
+    global ROOT, SINGLE, BUILD, CLIPS, STUDIO, CARDS_DIR, PROJECTS, FFMPEG, FFPROBE, INDEX, ASR_DIR, WAV_DIR
+    global _VIDEOS
+    root = os.path.abspath(root)
+    if not os.path.isdir(root):
+        raise RuntimeError(f"Folder not found: {root}")
+    if single:
+        single = os.path.abspath(single)
+        if not os.path.exists(single):
+            raise RuntimeError(f"Video not found: {single}")
+    ROOT, SINGLE = root, single
+    BUILD = os.path.join(root, "build")
+    CLIPS = os.path.join(BUILD, "clips")
+    STUDIO = os.path.join(BUILD, "studio")
+    CARDS_DIR = os.path.join(STUDIO, "cards")
+    PROJECTS = os.path.join(STUDIO, "projects")
+    INDEX = os.path.join(STUDIO, "index")
+    ASR_DIR = os.path.join(INDEX, "asr")
+    WAV_DIR = os.path.join(INDEX, "wav16k")
+    for d in (BUILD, CLIPS, STUDIO, CARDS_DIR, PROJECTS, INDEX, ASR_DIR, WAV_DIR):
+        os.makedirs(d, exist_ok=True)
+    FFMPEG, FFPROBE = _resolve_ffmpeg(root)
+
+    # patch the shared engine so its search/locate/verify work against this workspace
+    core.ROOT = root
+    core.TR = os.path.join(root, "Transcripts")
+    core.BUILD = BUILD
+    core.CLIPS = CLIPS
+    core.FFMPEG = FFMPEG
+    core.FFPROBE = FFPROBE
+    core.INDEX = INDEX
+    core.ASR_DIR = ASR_DIR
+    core.WAV_DIR = WAV_DIR
+    core.DUR_CACHE = os.path.join(STUDIO, "durations.json")
+    core._durs = read_json(core.DUR_CACHE, {}) or {}
+    core.video_list = video_list
+
+    _VIDEOS = scan_videos()
+    cfg = load_config()
+    recent = [r for r in cfg.get("recent", []) if isinstance(r, str) and os.path.isdir(r) and r != root]
+    cfg["recent"] = ([root] + recent)[:8]
+    cfg.update({"root": root, "single": single or ""})
+    save_config(cfg)
+    if log:
+        log(f"Workspace: {root}  ({'single video: ' + os.path.basename(single) if single else str(len(_VIDEOS)) + ' video(s)'})")
+
+
+def workspace_label() -> str:
+    if not ROOT:
+        return "no folder open"
+    if SINGLE:
+        return os.path.basename(SINGLE)
+    return os.path.basename(ROOT.rstrip("\\/")) or ROOT
+
+
+def default_slug() -> str:
+    """Bottom slug on title cards: derived from the opened folder, never hard-coded."""
+    if not ROOT:
+        return ""
+    return (os.path.basename(ROOT.rstrip("\\/")) or "").upper()[:40]
+
+
+_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _hidden() -> dict:
+    """Keep console windows from flashing when the GUI runs under pythonw."""
+    return {"creationflags": _NO_WIN} if os.name == "nt" else {}
+
+
+def run(cmd: list[str], log=None, check: bool = True, cwd=None) -> subprocess.CompletedProcess:
+    if log:
+        log("$ " + " ".join(os.path.basename(c) if i == 0 else c for i, c in enumerate(cmd))[:200])
+    p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, stdin=subprocess.DEVNULL,
+                       encoding="utf-8", errors="replace", **_hidden())
+    if p.returncode != 0 and check:
+        err = (p.stderr or p.stdout or "").strip()[-800:]
+        raise RuntimeError(f"command failed ({p.returncode}): {err}")
+    return p
+
+
+def slug(s: str, n: int = 60) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", (s or "").lower())[:n].strip("_")
+
+
+def probe(path: str) -> dict:
+    out = subprocess.run([FFPROBE, "-v", "error", "-print_format", "json", "-show_format",
+                          "-show_streams", path], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", **_hidden()).stdout
+    j = json.loads(out)
+    v = next((s for s in j.get("streams", []) if s.get("codec_type") == "video"), {})
+    a = next((s for s in j.get("streams", []) if s.get("codec_type") == "audio"), {})
+    num, den = (v.get("r_frame_rate") or "0/1").split("/")
+    try:
+        fps = round(float(num) / float(den or 1), 2)
+    except Exception:
+        fps = 0.0
+    ct = (j.get("format", {}).get("tags", {}) or {}).get("creation_time")
+    return {"path": path, "dur": round(float(j["format"]["duration"]), 2),
+            "w": v.get("width"), "h": v.get("height"), "fps": fps,
+            "vcodec": v.get("codec_name"), "acodec": a.get("codec_name"),
+            "creation_time": ct}
+
+
+def fmt_time(t: float | None) -> str:
+    if t is None:
+        return "--:--"
+    t = max(0.0, float(t))
+    m, s = divmod(t, 60)
+    if m >= 60:
+        h, m = divmod(int(m), 60)
+        return f"{h}:{int(m):02d}:{int(s):02d}"
+    return f"{int(m)}:{int(s):02d}"
+
+
+def fmt_tc(t: float | None) -> str:
+    """mm:ss.cc"""
+    if t is None:
+        return "--:--.--"
+    t = max(0.0, float(t))
+    m, s = divmod(t, 60)
+    return f"{int(m)}:{s:05.2f}"
+
+
+def read_json(path: str, default=None):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def write_json(path: str, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1, ensure_ascii=False)
+
+
+# ----------------------------------------------------------------------------- video index
+
+def _transcript_dirs(root: str) -> list[str]:
+    out = []
+    try:
+        for d in os.listdir(root):
+            if d.lower() in ("transcripts", "transcript", "text", "subtitles") and os.path.isdir(os.path.join(root, d)):
+                out.append(os.path.join(root, d))
+    except OSError:
+        pass
+    return out
+
+
+def _norm_key(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _find_transcript(mp4: str, tr_maps: list[dict]) -> str | None:
+    stem = os.path.splitext(os.path.basename(mp4))[0]
+    for m in tr_maps:
+        for key in (stem.lower(), _norm_key(stem)):
+            if key in m and os.path.exists(m[key]):
+                return m[key]
+    return None
+
+
+def scan_videos() -> list[dict]:
+    """Index top-level videos of the workspace (or the single opened file)."""
+    if not ROOT:
+        return []
+    cache_path = os.path.join(STUDIO, "videos.json") if STUDIO else None
+    cache = read_json(cache_path, {}) if cache_path else {}
+    old = {v["mp4"]: v for v in (_VIDEOS or [])}
+
+    if SINGLE:
+        mp4s = [SINGLE]
+    else:
+        mp4s = []
+        try:
+            for f in sorted(os.listdir(ROOT)):
+                if f.lower().endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v")) and not f.startswith("_"):
+                    p = os.path.join(ROOT, f)
+                    if os.path.isfile(p):
+                        mp4s.append(p)
+        except OSError:
+            mp4s = []
+
+    tr_maps = []
+    # explicit order.json (mp4 -> txt) if the archive provides one
+    for cand in (os.path.join(ROOT, "tools", "index", "order.json"), os.path.join(ROOT, "order.json")):
+        od = read_json(cand)
+        if isinstance(od, list):
+            m: dict = {}
+            for row in od:
+                try:
+                    mp4n, txtn = row[1], row[2]
+                except Exception:
+                    continue
+                if txtn:
+                    for td in _transcript_dirs(ROOT):
+                        tp = os.path.join(td, txtn)
+                        if os.path.exists(tp):
+                            for key in {os.path.splitext(mp4n)[0].lower(), _norm_key(os.path.splitext(mp4n)[0]),
+                                        os.path.splitext(mp4n)[0].lower() + ".mp4", _norm_key(mp4n)}:
+                                m[key] = tp
+            if m:
+                tr_maps.append(m)
+    for td in _transcript_dirs(ROOT):
+        m = {}
+        try:
+            for f in os.listdir(td):
+                if f.lower().endswith((".txt", ".srt", ".md")):
+                    st = os.path.splitext(f)[0]
+                    m.setdefault(st.lower(), os.path.join(td, f))
+                    m.setdefault(_norm_key(st), os.path.join(td, f))
+        except OSError:
+            pass
+        tr_maps.append(m)
+    # transcripts sitting next to the videos
+    m = {}
+    for p in mp4s:
+        st = os.path.splitext(os.path.basename(p))[0]
+        for ext in (".txt", ".srt"):
+            tp = os.path.join(ROOT, st + ext)
+            if os.path.exists(tp) and st not in m:
+                m[st.lower()] = tp
+    tr_maps.append(m)
+
+    out = []
+    for i, p in enumerate(mp4s):
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            mt = 0
+        hit = cache.get(p) if isinstance(cache.get(p), dict) else None
+        if hit and abs(hit.get("mtime", 0) - mt) < 1e-3 and "probe" in hit:
+            pr = hit["probe"]
+        else:
+            try:
+                pr = probe(p)
+            except Exception as e:  # noqa: BLE001
+                pr = {"error": str(e), "dur": 0}
+        date = (pr.get("creation_time") or "")[:10]
+        if not date:
+            date = time.strftime("%Y-%m-%d", time.localtime(mt))
+        txt = _find_transcript(p, tr_maps)
+        title = os.path.splitext(os.path.basename(p))[0]
+        out.append({"id": i, "date": date, "title": title, "mp4": p, "txt": txt,
+                    "probe": pr, "has_transcript": bool(txt)})
+        cache[p] = {"mtime": mt, "probe": pr}
+    if cache_path:
+        write_json(cache_path, cache)
+    return out
+
+
+def rescan():
+    global _VIDEOS
+    _VIDEOS = scan_videos()
+    return _VIDEOS
+
+
+def all_videos() -> list[dict]:
+    return _VIDEOS
+
+
+def video_list() -> list[dict]:
+    """Videos that have a usable transcript (what the shared engine searches)."""
+    return [v for v in _VIDEOS if v.get("txt") and os.path.exists(v["txt"])]
+
+
+def read_transcript(v: dict) -> str:
+    if not v.get("txt"):
+        return ""
+    try:
+        return open(v["txt"], encoding="utf-8", errors="replace").read()
+    except Exception:
+        return ""
+
+
+def search_transcripts(phrase: str) -> list[dict]:
+    if not video_list():
+        return []
+    words = core.norm_words(phrase)
+    if len(words) < 2:
+        # the engine's prefilter needs 2+ tokens; short queries are answered by plain substring search
+        out = []
+        needle = (phrase or "").strip().lower()
+        if needle:
+            for v in video_list():
+                text = read_transcript(v)
+                low = text.lower()
+                pos = low.find(needle)
+                if pos >= 0:
+                    out.append({**v, "ratio": 1.0, "char": pos, "frac": round(pos / max(1, len(text)), 4),
+                                "excerpt": text[max(0, pos - 60): pos + 220]})
+        out.sort(key=lambda h: -h["ratio"])
+        return out
+    hits = core.find_in_transcript(phrase)
+    out = []
+    for h in hits:
+        v = h["video"]
+        out.append({**v, "ratio": h["ratio"], "char": h["char"], "frac": h["frac"],
+                    "excerpt": h["excerpt"]})
+    return out
+
+
+# ----------------------------------------------------------------------------- ASR / transcripts
+
+def _write_transcript_from_words(v: dict, words: list[dict]) -> str:
+    """Create a plain-text transcript next to the archive's transcripts when one is missing."""
+    td = _transcript_dirs(ROOT)
+    out_dir = td[0] if td else os.path.join(ROOT, "Transcripts")
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, os.path.splitext(os.path.basename(v["mp4"]))[0] + ".txt")
+    text = "".join(w["w"] for w in words).strip()
+    text = re.sub(r"\s+", " ", text)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+    v["txt"] = path
+    v["has_transcript"] = True
+    return path
+
+
+def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=None,
+                     write_txt: bool = True) -> list[dict]:
+    """Full word-level transcription (cached); writes a .txt transcript if the video has none.
+
+    write_txt=False stops before writing a plain transcript - used when speaker labelling will
+    write the transcript directly, so no speaker-less copy is ever created (or backed up).
+    """
+    log = log or (lambda s: None)
+    tag = slug(v["title"], 48)
+    cache = os.path.join(ASR_DIR, f"{tag}__full.json")
+    if os.path.exists(cache):
+        words = read_json(cache, []) or []
+    else:
+        log(f"Transcribing full audio: {v['title'][:60]} …")
+        wav = os.path.join(WAV_DIR, f"{tag}__full.wav")
+        core._extract(v["mp4"], wav)
+        words = core._transcribe_wav(wav, 0.0, model, device)
+        try:
+            os.remove(wav)
+        except OSError:
+            pass
+        write_json(cache, words)
+    if write_txt and (not v.get("txt") or not os.path.exists(v["txt"])):
+        p = _write_transcript_from_words(v, words)
+        log(f"Transcript written: {p}")
+    return words
+
+
+def locate_phrase(phrase: str, hint: str | None = None, model: str = "medium",
+                  device: str = "cuda", log=None) -> list[dict]:
+    """Transcript match -> word-accurate locate. Falls back to full ASR when no transcript exists."""
+    log = log or (lambda s: None)
+    hits = core.find_in_transcript(phrase) if video_list() else []
+    if hint:
+        h = hint.lower()
+        hits = [x for x in hits if h in x["video"]["title"].lower()]
+    if hits:
+        return core.locate(phrase, hint or None, model, device)
+
+    # ---- fallback: videos without a transcript (single-video mode always lands here)
+    pool = [v for v in _VIDEOS if not v.get("has_transcript")]
+    if hint:
+        pool = [v for v in pool if hint.lower() in v["title"].lower()]
+    if SINGLE:
+        pool = [v for v in _VIDEOS if v["mp4"] == SINGLE] or pool[:1]
+    pool = pool[:5]
+    if not pool:
+        return []
+    out = []
+    for v in pool:
+        words = transcribe_video(v, model, device, log)
+        a = core.align(phrase, words)
+        if a is None:
+            log(f"No alignment in {v['title'][:50]}")
+            continue
+        out.append(_result_from_align(v, words, a, phrase, 0.0))
+    return out
+
+
+def _result_from_align(v: dict, words: list[dict], a: dict, phrase: str, tr_ratio: float) -> dict:
+    """Sentence-boundary expansion, mirroring core.locate."""
+    i0, i1 = a["i0"], a["i1"]
+    MAX_BACK, MAX_FWD = 3.5, 12.0
+    while i0 > 0 and words[i0]["s"] - words[i0 - 1]["e"] < 0.9 \
+            and words[i0 - 1]["w"].strip()[-1:] not in ".!?" \
+            and words[i1]["e"] - words[i0 - 1]["s"] <= MAX_BACK + MAX_FWD:
+        i0 -= 1
+    while i1 < len(words) - 1 and words[i1 + 1]["s"] - words[i1]["e"] < 0.9 \
+            and words[i1]["w"].strip()[-1:] not in ".!?" \
+            and words[i1 + 1]["e"] - words[i0]["s"] <= MAX_BACK + MAX_FWD:
+        i1 += 1
+    return {"video_id": v["id"], "title": v["title"], "date": v["date"], "mp4": v["mp4"],
+            "score": a["score"], "t0": max(0.0, words[i0]["s"] - 0.18), "t1": words[i1]["e"] + 0.45,
+            "tr_ratio": tr_ratio, "text": "".join(w["w"] for w in words[i0:i1 + 1]).strip(),
+            "words": words[i0:i1 + 1]}
+
+
+# ----------------------------------------------------------------------------- cutting
+
+def _video_chain(blur_fill: bool, target: str, flip: bool, fade: bool, dur: float) -> str:
+    W, H = target.split("x")
+    pre = "hflip,vflip," if flip else ""
+    vf = ""
+    if fade:
+        vf = f",fade=t=in:st=0:d=0.06,fade=t=out:st={max(0.0, dur - 0.06):.2f}:d=0.06"
+    if blur_fill:
+        return (f"[0:v]{pre}scale={target}:force_original_aspect_ratio=increase,crop={W}:{H},"
+                f"boxblur=40:2,eq=brightness=-0.25[bg];"
+                f"[0:v]{pre}scale={target}:force_original_aspect_ratio=decrease[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2{vf}[v]")
+    return (f"[0:v]{pre}scale={target}:force_original_aspect_ratio=decrease,"
+            f"pad={W}:{H}:({W}-iw)/2:({H}-ih)/2:color=black,setsar=1{vf}[v]")
+
+
+def cut_clip(mp4: str, t0: float, t1: float, out: str, blur_fill: bool = False,
+             target: str = "1920x1080", flip: bool = False, loudnorm: bool = True,
+             log=None) -> str:
+    """Re-encode a range to 1080p/30 x264 crf18 + AAC 48k stereo (same recipe as core.cut)."""
+    dur = max(0.05, t1 - t0)
+    af = (f"afade=t=in:st=0:d=0.05,afade=t=out:st={max(0.0, dur - 0.05):.2f}:d=0.05,"
+          "loudnorm=I=-16:TP=-1.5:LRA=11") if loudnorm else \
+         f"afade=t=in:st=0:d=0.05,afade=t=out:st={max(0.0, dur - 0.05):.2f}:d=0.05"
+    fc = _video_chain(blur_fill, target, flip, True, dur) + f";[0:a]{af}[a]"
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{t0:.3f}", "-i", mp4,
+           "-t", f"{dur:.3f}", "-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+           "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "30",
+           "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out]
+    run(cmd, log=log)
+    return out
+
+
+def make_cues(words: list[dict], t0: float) -> list[dict]:
+    """Group word-level ASR (absolute times) into caption cues relative to the clip start."""
+    cues, cur, start = [], [], None
+    for w in words:
+        txt = w["w"].strip()
+        if not txt:
+            continue
+        if start is None:
+            start = w["s"]
+        if cur and (w["s"] - cur[-1]["e"] > 0.65 or (w["e"] - start) > 7.0):
+            cues.append({"a": round(max(0.0, start - t0), 2), "b": round(cur[-1]["e"] - t0, 2),
+                         "t": " ".join(x["w"].strip() for x in cur)})
+            cur, start = [], w["s"]
+        cur.append(w)
+        if txt[-1:] in ".?!…" and (w["e"] - start) >= 1.2:
+            cues.append({"a": round(max(0.0, start - t0), 2), "b": round(w["e"] - t0, 2),
+                         "t": " ".join(x["w"].strip() for x in cur)})
+            cur, start = [], None
+    if cur:
+        cues.append({"a": round(max(0.0, start - t0), 2), "b": round(cur[-1]["e"] - t0, 2),
+                     "t": " ".join(x["w"].strip() for x in cur)})
+    return [c for c in cues if c["t"]]
+
+
+def clip_path(name: str) -> str:
+    return os.path.join(CLIPS, os.path.splitext(os.path.basename(name))[0] + ".mp4")
+
+
+def _sidecar(clip_mp4: str) -> str:
+    return os.path.splitext(clip_mp4)[0] + ".json"
+
+
+def _next_order(name: str) -> int:
+    m = re.match(r"(\d+)", os.path.basename(name))
+    return int(m.group(1)) if m else 0
+
+
+def cut_phrase_clip(phrase: str, name: str, hint: str | None = None, treatment: str = "A",
+                    model: str = "medium", device: str = "cuda", flip: bool = False,
+                    candidates: list[dict] | None = None, chosen: int = 0,
+                    log=None) -> dict:
+    """Locate -> cut -> verify -> sidecar. `candidates` lets the UI reuse prior locate results."""
+    log = log or (lambda s: None)
+    if candidates is None:
+        log(f"Searching for “{phrase}”…")
+        candidates = locate_phrase(phrase, hint, model, device, log)
+    if not candidates:
+        raise RuntimeError(f"No match for “{phrase}”" + (f" in videos matching “{hint}”" if hint else ""))
+    r = candidates[chosen]
+    out = clip_path(name)
+    dur = r["t1"] - r["t0"]
+    log(f"Cutting {os.path.basename(out)}  [{fmt_tc(r['t0'])} – {fmt_tc(r['t1'])}]  {dur:.1f}s  "
+        f"source: {r['title'][:60]}  (score {r['score']})")
+    if treatment == "C":
+        _cut_audio_over_card(r, out, phrase, log)
+    else:
+        cut_clip(r["mp4"], r["t0"], r["t1"], out, blur_fill=(treatment == "B"), flip=flip, log=log)
+    meta = {"order": _next_order(name), "act": "", "key": phrase, "title": r["title"],
+            "date": r["date"], "video_id": r["video_id"], "t0": round(r["t0"], 2),
+            "t1": round(r["t1"], 2), "dur": round(dur, 2), "treatment": treatment, "flip": flip,
+            "text": r.get("text", ""), "clip": out, "phrase": phrase,
+            "clipped_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if r.get("words"):
+        meta["cues"] = make_cues(r["words"], r["t0"])
+    log("Round-trip verifying (re-transcribing the clip)…")
+    v = core.verify(out, phrase, device)
+    meta["verify"] = {"ok": v["ok"], "ratio": v["ratio"], "heard": v["heard"]}
+    write_json(_sidecar(out), meta)
+    log(f"Verify: ratio {v['ratio']}  ok={v['ok']}")
+    return meta
+
+
+def cut_range_clip(video: dict, t0: float, t1: float, name: str, treatment: str = "A",
+                   flip: bool = False, text: str = "", log=None) -> dict:
+    out = clip_path(name)
+    if treatment == "C":
+        _cut_audio_over_card({"mp4": video["mp4"], "t0": t0, "t1": t1, "title": video["title"],
+                              "date": video["date"], "video_id": video["id"], "text": text},
+                             out, text, log)
+    else:
+        cut_clip(video["mp4"], t0, t1, out, blur_fill=(treatment == "B"), flip=flip, log=log)
+    pr = probe(out)
+    meta = {"order": _next_order(name), "act": "", "key": "", "title": video["title"],
+            "date": video["date"], "video_id": video["id"], "t0": round(t0, 2),
+            "t1": round(t1, 2), "dur": pr["dur"], "treatment": treatment, "flip": flip,
+            "text": text, "clip": out, "phrase": "", "clipped_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "verify": {"ok": False, "ratio": 0.0}}
+    write_json(_sidecar(out), meta)
+    return meta
+
+
+def _cut_audio_over_card(r: dict, out: str, phrase: str, log=None) -> str:
+    """Treatment C / burned beat: title card picture over the source audio for the range."""
+    tmp = os.path.join(CARDS_DIR, "_beat_" + slug(os.path.basename(out), 40) + ".png")
+    text = (phrase or "").strip() or (r.get("text", "") or "")[:120] or " "
+    render_card_png(tmp, kicker="", title=text, sub="", style="quote", quote_sig="",
+                    slug=default_slug())
+    dur = max(0.05, r["t1"] - r["t0"])
+    fc = (f"[0:v]fade=t=in:st=0:d=0.25,fade=t=out:st={max(0.0, dur - 0.25):.2f}:d=0.25[v];"
+          f"[1:a]afade=t=in:st=0:d=0.05,afade=t=out:st={max(0.0, dur - 0.05):.2f}:d=0.05,"
+          "loudnorm=I=-16:TP=-1.5:LRA=11[a]")
+    cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+           "-loop", "1", "-framerate", "30", "-t", f"{dur:.3f}", "-i", tmp,
+           "-ss", f"{r['t0']:.3f}", "-t", f"{dur:.3f}", "-i", r["mp4"],
+           "-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-shortest",
+           "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "30",
+           "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out]
+    run(cmd, log=log)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    return out
+
+
+def verify_clip(name_or_path: str, phrase: str, device: str = "cuda") -> dict:
+    path = name_or_path if os.path.isabs(name_or_path) else clip_path(name_or_path)
+    res = core.verify(path, phrase, device)
+    j = read_json(_sidecar(path))
+    if j is not None:
+        j["verify"] = {"ok": res["ok"], "ratio": res["ratio"], "heard": res["heard"]}
+        write_json(_sidecar(path), j)
+    return res
+
+
+def recut(name: str, treatment: str | None = None, t0: float | None = None, t1: float | None = None,
+          flip: bool | None = None, log=None) -> dict:
+    """Re-cut an existing library clip from its source with new treatment / trim / flip."""
+    path = clip_path(name)
+    j = read_json(_sidecar(path))
+    if not j:
+        raise RuntimeError("No sidecar metadata for " + name)
+    src = _find_source_mp4(j)
+    if not src:
+        raise RuntimeError("Source video not found for " + name)
+    nt0 = j["t0"] if t0 is None else float(t0)
+    nt1 = j["t1"] if t1 is None else float(t1)
+    trt = treatment or j.get("treatment", "A")
+    flp = j.get("flip", False) if flip is None else bool(flip)
+    if trt == "C":
+        _cut_audio_over_card({"mp4": src, "t0": nt0, "t1": nt1, "title": j.get("title", ""),
+                              "date": j.get("date", ""), "video_id": j.get("video_id"),
+                              "text": j.get("text", "")}, path, j.get("phrase") or j.get("key", ""), log)
+    else:
+        cut_clip(src, nt0, nt1, path, blur_fill=(trt == "B"), flip=flp, log=log)
+    pr = probe(path)
+    j.update({"treatment": trt, "flip": flp, "t0": round(nt0, 2), "t1": round(nt1, 2),
+              "dur": pr["dur"], "recut_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    phrase = j.get("phrase") or j.get("key") or ""
+    if phrase and trt != "C":
+        try:
+            v = core.verify(path, phrase, "cuda")
+            j["verify"] = {"ok": v["ok"], "ratio": v["ratio"], "heard": v["heard"]}
+        except Exception as e:  # noqa: BLE001
+            if log:
+                log(f"verify skipped: {e}")
+    elif trt == "C":
+        j["verify"] = {"ok": True, "ratio": 1.0, "heard": ""}
+    write_json(_sidecar(path), j)
+    return j
+
+
+def _find_source_mp4(j: dict) -> str | None:
+    title = j.get("title")
+    if title:
+        for v in _VIDEOS:
+            if v["title"] == title:
+                return v["mp4"]
+    for v in _VIDEOS:
+        if j.get("video_id") is not None and v["id"] == j["video_id"]:
+            return v["mp4"]
+    return None
+
+
+def delete_clip(name: str):
+    for p in (clip_path(name), os.path.splitext(clip_path(name))[0] + ".json"):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+def library() -> list[dict]:
+    if not CLIPS:
+        return []
+    out = []
+    for f in sorted(os.listdir(CLIPS)):
+        if not f.lower().endswith(".mp4"):
+            continue
+        p = os.path.join(CLIPS, f)
+        j = read_json(_sidecar(p)) or {}
+        try:
+            d = core.duration(p)
+        except Exception:
+            d = j.get("dur", 0.0)
+        out.append({"name": f[:-4], "path": p, "dur": round(float(d), 2),
+                    "title": j.get("title", ""), "date": j.get("date", ""),
+                    "t0": j.get("t0"), "t1": j.get("t1"), "text": j.get("text", ""),
+                    "phrase": j.get("phrase") or j.get("key", ""), "treatment": j.get("treatment", ""),
+                    "flip": j.get("flip", False), "act": j.get("act", ""),
+                    "verify": j.get("verify", {}), "is_card": bool(j.get("card", False)) or
+                    f.startswith(("card_", "tl_", "burn_", "beat_")),
+                    "cues": j.get("cues", []), "order": j.get("order", 0), "meta": j})
+    out.sort(key=lambda c: (c["order"], c["name"]))
+    return out
+
+
+# ----------------------------------------------------------------------------- title cards
+
+def _font(name: str, size: int, weight: str | None = None) -> ImageFont.FreeTypeFont:
+    path = os.path.join(FONT_DIR, name)
+    if not os.path.exists(path):
+        path = os.path.join(FONT_DIR, "segoeui.ttf")
+    f = ImageFont.truetype(path, size)
+    if weight:
+        try:
+            f.set_variation_by_name(weight)
+        except Exception:
+            pass
+    return f
+
+
+def _tracked_w(text: str, f, tracking: float) -> float:
+    return sum(f.getlength(ch) + tracking for ch in text) - tracking if text else 0.0
+
+
+def _draw_tracked(draw, xy, text: str, f, fill, tracking: float):
+    x, y = xy
+    for ch in text:
+        draw.text((x, y), ch, font=f, fill=fill)
+        x += f.getlength(ch) + tracking
+
+
+def _wrap(text: str, f, max_w: float) -> list[str]:
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        if f.getlength(test) <= max_w or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _background(w: int = 1920, h: int = 1080) -> Image.Image:
+    """Dark gradient + vignette + grain."""
+    import numpy as np
+    yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    base = 0.055 + 0.035 * (1 - yy)
+    glow = np.exp(-(((xx - 0.5) ** 2) / 0.18 + ((yy - 0.42) ** 2) / 0.10)) * 0.030
+    vig = 1.0 - 0.55 * (((xx - 0.5) ** 2) * 1.1 + ((yy - 0.5) ** 2) * 1.3)
+    rng = np.random.default_rng(7)
+    grain = rng.normal(0.0, 0.012, (h, w)).astype(np.float32)
+    lum = np.clip((base + glow) * vig + grain, 0, 1)
+    arr = np.stack([lum * 255, lum * 250, lum * 236], axis=-1).astype(np.uint8)
+    return Image.fromarray(arr, "RGB")
+
+
+def render_card_png(path: str, kicker: str = "", title: str = "", sub: str = "",
+                    style: str = "title", seconds: float = 4.0, quote_sig: str = "GUNNY",
+                    rows: list[str] | None = None, slug: str | None = None) -> str:
+    W, H = 1920, 1080
+    img = _background(W, H)
+    d = ImageDraw.Draw(img)
+    max_w = 1560
+    blocks: list[tuple] = []
+
+    if style == "tile":
+        rows = rows or []
+        f_head = _font("bahnschrift.ttf", 28, "SemiBold")
+        blocks.append(("tracked", ("WHAT FOLLOWS", f_head, (150, 150, 150), 10.0, 40), 28, 54))
+        row_h = 58
+        n = max(1, len(rows))
+        f_lab = _font("bahnschrift.ttf", 30, "SemiBold")
+        f_txt = _font("segoeui.ttf", 32)
+        rail_x = 700
+        blocks.append(("tile_rows", (rows, f_lab, f_txt, rail_x, row_h), n * row_h, 44))
+    else:
+        if kicker:
+            f_k = _font("bahnschrift.ttf", 30, "SemiBold")
+            blocks.append(("tracked", (kicker.upper(), f_k, AMBER, 8.0, 30), 30, 30))
+        if style == "quote":
+            blocks.append(("rule", None, 3, 34))
+        if title:
+            size = 148 if style != "quote" else 96
+            weight = "Light" if style != "quote" else "Regular"
+            f_t = _font("bahnschrift.ttf", size, weight)
+            while True:
+                lines = _wrap(title, f_t, max_w)
+                if all(f_t.getlength(ln) <= max_w for ln in lines) and len(lines) <= (4 if style != "quote" else 5):
+                    break
+                size -= 4
+                if size <= 44:
+                    break
+                f_t = _font("bahnschrift.ttf", size, weight)
+            lh = int(size * 1.16)
+            blocks.append(("lines", (lines, f_t, (245, 243, 238), lh), lh * len(lines), 34))
+        if style != "quote":
+            blocks.append(("rule", None, 3, 34))
+        if sub:
+            f_s = _font("segoeui.ttf", 34)
+            lines = _wrap(sub, f_s, max_w)
+            lh = 46
+            blocks.append(("lines", (lines, f_s, (170, 170, 170), lh), lh * len(lines), 30))
+        if style == "quote" and quote_sig:
+            blocks.append(("tracked", (quote_sig.upper(), _font("bahnschrift.ttf", 28, "SemiBold"),
+                                       (150, 150, 150), 9.0, 40), 28, 24))
+
+    total_h = sum(b[2] + b[3] for b in blocks) - (blocks[-1][3] if blocks else 0)
+    y = int(H * 0.48 - total_h / 2)
+
+    for kind, payload, hgt, gap in blocks:
+        if kind == "tracked":
+            text, f, color, tracking, _ = payload
+            tw = _tracked_w(text, f, tracking)
+            _draw_tracked(d, ((W - tw) / 2, y), text, f, color, tracking)
+        elif kind == "rule":
+            d.rectangle([(W - 132) / 2, y, (W + 132) / 2, y + 3], fill=AMBER)
+        elif kind == "lines":
+            lines, f, color, lh = payload
+            yy = y
+            for ln in lines:
+                lw = f.getlength(ln)
+                d.text(((W - lw) / 2, yy), ln, font=f, fill=color)
+                yy += lh
+        elif kind == "tile_rows":
+            rows, f_lab, f_txt, rail_x, row_h = payload
+            yy = y
+            d.line([(rail_x, yy - 18), (rail_x, yy + len(rows) * row_h - 26)], fill=(70, 70, 70), width=2)
+            for r in rows:
+                if "|" in r:
+                    lab, txt = [x.strip() for x in r.split("|", 1)]
+                else:
+                    lab, txt = "", r.strip()
+                d.ellipse([rail_x - 5, yy + 12, rail_x + 5, yy + 22], fill=AMBER)
+                lw = f_lab.getlength(lab)
+                d.text((rail_x - 34 - lw, yy + 2), lab, font=f_lab, fill=AMBER)
+                d.text((rail_x + 30, yy), txt, font=f_txt, fill=(238, 236, 232))
+                yy += row_h
+        y += hgt + gap
+
+    slug_text = default_slug() if slug is None else slug
+    if slug_text:
+        f_g = _font("bahnschrift.ttf", 20, "SemiBold")
+        tw = _tracked_w(slug_text, f_g, 10.0)
+        _draw_tracked(d, ((W - tw) / 2, H - 78), slug_text, f_g, (110, 110, 110), 10.0)
+
+    img.save(path)
+    return path
+
+
+def make_card(text: str, name: str, sub: str = "", seconds: float = 4.0, kicker: str = "",
+              style: str = "title", rows: list[str] | None = None, log=None) -> dict:
+    png = os.path.join(CARDS_DIR, name + ".png")
+    render_card_png(png, kicker=kicker, title=text, sub=sub, style=style, seconds=seconds, rows=rows)
+    out = clip_path(name)
+    sec = max(0.5, float(seconds))
+    fc = (f"[0:v]fade=t=in:st=0:d=0.6,fade=t=out:st={max(0.0, sec - 0.6):.2f}:d=0.6,"
+          "format=yuv420p,setsar=1[v]")
+    run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+         "-loop", "1", "-framerate", "30", "-t", f"{sec:.2f}", "-i", png,
+         "-f", "lavfi", "-t", f"{sec:.2f}", "-i", "anullsrc=r=48000:cl=stereo",
+         "-filter_complex", fc, "-map", "[v]", "-map", "1:a", "-t", f"{sec:.2f}",
+         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "30",
+         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out],
+        log=log)
+    meta = {"order": _next_order(name), "clip": out, "dur": sec, "text": text, "sub": sub,
+            "kicker": kicker, "style": style, "card": True, "title": "", "act": "",
+            "verify": {"ok": True, "ratio": 1.0}, "png": png}
+    write_json(_sidecar(out), meta)
+    return meta
+
+
+# ----------------------------------------------------------------------------- assembly / export
+
+def assemble(names: list[str], out_name: str, reencode: bool = False, log=None) -> dict:
+    seq = []
+    for n in names:
+        p = n if os.path.isabs(n) else clip_path(n)
+        if not os.path.exists(p):
+            raise RuntimeError(f"Missing clip: {p}")
+        seq.append(p)
+    if not seq:
+        raise RuntimeError("Timeline is empty")
+    out = os.path.join(BUILD, out_name + ".mp4")
+    if reencode:
+        cmd = [FFMPEG, "-y", "-hide_banner", "-loglevel", "error"]
+        for p in seq:
+            cmd += ["-i", p]
+        fc = "".join(f"[{i}:v][{i}:a]" for i in range(len(seq)))
+        fc += f"concat=n={len(seq)}:v=1:a=1[v][a]"
+        cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-r", "30",
+                "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+                "-movflags", "+faststart", out]
+        run(cmd, log=log)
+    else:
+        lst = os.path.join(BUILD, f"_{slug(out_name, 40)}_concat.txt")
+        with open(lst, "w", encoding="utf-8") as fh:
+            for p in seq:
+                fh.write("file '" + p.replace("\\", "/").replace("'", "'\\''") + "'\n")
+        run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0",
+             "-i", lst, "-c", "copy", "-movflags", "+faststart", out], log=log)
+    durs = []
+    for p in seq:
+        try:
+            durs.append(core.duration(p))
+        except Exception:
+            durs.append(0.0)
+    total = sum(durs)
+    return {"out": out, "clips": len(seq), "dur": round(total, 1), "dur_str": fmt_time(total),
+            "probe": probe(out)}
+
+
+def master_export(src: str, out_name: str, lufs: float = -14.0, tp: float = -1.5, log=None) -> dict:
+    """Loudness pass on an assembled cut (video stream copied)."""
+    out = os.path.join(BUILD, out_name + ".mp4")
+    run([FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-i", src,
+         "-c:v", "copy", "-af", f"loudnorm=I={lufs}:TP={tp}:LRA=11",
+         "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
+         "-movflags", "+faststart", out], log=log)
+    return {"out": out, "probe": probe(out), "loudness": measure_loudness(out)}
+
+
+def measure_loudness(path: str) -> dict:
+    p = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-i", path, "-filter_complex",
+                        "ebur128=peak=true", "-f", "null", "-"], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", **_hidden())
+    txt = p.stderr
+    i = re.findall(r"I:\s+(-?[\d.]+) LUFS", txt)
+    tp = re.findall(r"Peak:\s+(-?[\d.]+) dBFS", txt)
+    lra = re.findall(r"LRA:\s+(-?[\d.]+) LU", txt)
+    return {"lufs": float(i[-1]) if i else None, "tp": float(tp[-1]) if tp else None,
+            "lra": float(lra[-1]) if lra else None}
+
+
+def write_srt(items: list[dict], path: str) -> int:
+    """items: timeline entries {name, cues?, text?, dur}. Cue times are clip-relative."""
+    def tc(t: float) -> str:
+        ms = int(round(max(0.0, t) * 1000))
+        h, ms = divmod(ms, 3600000)
+        m, ms = divmod(ms, 60000)
+        s, ms = divmod(ms, 1000)
+        return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+    lines, idx, off = [], 1, 0.0
+    for it in items:
+        dur = float(it.get("dur") or 0.0)
+        cues = it.get("cues") or []
+        if not cues and it.get("text") and not it.get("is_card"):
+            cues = [{"a": 0.0, "b": dur, "t": it["text"][:200]}]
+        for c in cues:
+            a = off + max(0.0, float(c["a"]))
+            b = off + min(dur if dur else float(c["b"]), max(float(c["b"]), float(c["a"]) + 0.3))
+            lines += [str(idx), f"{tc(a)} --> {tc(b)}", c["t"].strip(), ""]
+            idx += 1
+        off += dur
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return idx - 1
+
+
+def find_duplicates(items: list[dict], word_thresh: float = 0.62) -> list[tuple[int, int, str]]:
+    """Greedy duplicate pairs: same source with >1 s overlap, or >62% shared words."""
+    def toks(s: str) -> set[str]:
+        s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+        return {w for w in re.findall(r"[a-z0-9']+", s) if len(w) > 2}
+
+    pairs = []
+    for i in range(len(items)):
+        a = items[i]
+        if a.get("is_card") or not a.get("text"):
+            continue
+        for k in range(i + 1, len(items)):
+            b = items[k]
+            if b.get("is_card") or not b.get("text"):
+                continue
+            reason = ""
+            if a.get("title") and a.get("title") == b.get("title") and a.get("t0") is not None \
+                    and b.get("t0") is not None:
+                ov = min(a["t1"], b["t1"]) - max(a["t0"], b["t0"])
+                if ov > 1.0:
+                    reason = f"same passage (overlap {ov:.1f}s)"
+            if not reason:
+                ta, tb = toks(a["text"]), toks(b["text"])
+                if ta and tb and len(ta & tb) / min(len(ta), len(tb)) > word_thresh:
+                    reason = f"shared words {len(ta & tb)}"
+            if reason:
+                pairs.append((i, k, reason))
+    return pairs
+
+
+def timeline_total(items: list[dict]) -> float:
+    return sum(float(i.get("dur") or 0.0) for i in items)
+
+
+# ----------------------------------------------------------------------------- new archive / download
+
+def create_archive(parent: str, name: str, transcripts_folder: bool = True) -> str:
+    """Create a new archive folder (with a Transcripts sub-folder) and return its path."""
+    name = (name or "").strip().rstrip(". ")
+    if not name or re.search(r'[<>:"/\\|?*]', name):
+        raise RuntimeError("Enter a valid folder name (no  < > : \" / \\ | ? * ).")
+    parent = os.path.abspath(parent)
+    if not os.path.isdir(parent):
+        raise RuntimeError(f"Parent folder not found: {parent}")
+    path = os.path.join(parent, name)
+    if os.path.isdir(path) and os.listdir(path):
+        raise RuntimeError(f"Folder already exists and is not empty:\n{path}")
+    os.makedirs(path, exist_ok=True)
+    if transcripts_folder:
+        os.makedirs(os.path.join(path, "Transcripts"), exist_ok=True)
+    return path
+
+
+def ytdlp_version() -> str | None:
+    try:
+        p = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], capture_output=True,
+                           text=True, timeout=20, encoding="utf-8", errors="replace", **_hidden())
+        return p.stdout.strip() or None
+    except Exception:
+        return None
+
+
+_VTT_TIME = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?\.\d{3}\s+-->")
+
+
+def vtt_to_text(path: str) -> str:
+    """Convert a WebVTT caption file (manual or YouTube auto-generated) to clean plain text."""
+    raw = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    out: list[str] = []
+    for ln in raw:
+        s = ln.strip()
+        if not s or s.upper().startswith(("WEBVTT", "KIND:", "LANGUAGE:", "NOTE", "STYLE")):
+            continue
+        if _VTT_TIME.match(s) or s.isdigit():
+            continue
+        s = re.sub(r"<[^>]+>", "", s)                 # <c>, <00:00:01.000> tags
+        s = s.replace("&amp;", "&").replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'")
+        s = " ".join(s.split())
+        if not s:
+            continue
+        # rolling auto-captions repeat the previous lines: skip anything already emitted recently
+        if out and (s == out[-1] or (len(out) >= 2 and s == " ".join(out[-2:]))):
+            continue
+        if out and out[-1].endswith(s) and len(s) > 3:
+            continue
+        if out and s.startswith(out[-1]) and len(out[-1]) > 3:
+            out[-1] = s                # the same cue grown by a word
+            continue
+        out.append(s)
+    text = " ".join(out)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def convert_vtts(root: str | None = None, log=None) -> int:
+    """Turn every *.vtt in the archive root into Transcripts/<stem>.txt and remove the vtt."""
+    root = root or ROOT
+    log = log or (lambda s: None)
+    if not root:
+        return 0
+    n = 0
+    try:
+        files = [f for f in os.listdir(root) if f.lower().endswith(".vtt")]
+    except OSError:
+        return 0
+    for f in files:
+        src = os.path.join(root, f)
+        stem = f[:-4]
+        for suf in (".en-orig", ".en-US", ".en-GB", ".en", ".eng"):
+            if stem.lower().endswith(suf):
+                stem = stem[: -len(suf)]
+                break
+        try:
+            text = vtt_to_text(src)
+            if not text:
+                continue
+            td = _transcript_dirs(root)
+            out_dir = td[0] if td else os.path.join(root, "Transcripts")
+            os.makedirs(out_dir, exist_ok=True)
+            dst = os.path.join(out_dir, stem + ".txt")
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+            os.remove(src)
+            n += 1
+            log(f"Transcript from subtitles: {os.path.basename(dst)}  ({len(text):,} chars)")
+        except Exception as e:  # noqa: BLE001
+            log(f"Could not convert {f}: {e}")
+    return n
+
+
+_DL_PROC = None
+_DL_CANCEL = False
+
+
+def cancel_download():
+    global _DL_CANCEL
+    _DL_CANCEL = True
+    p = _DL_PROC
+    if p is not None and p.poll() is None:
+        try:
+            p.terminate()
+        except Exception:
+            pass
+
+
+QUALITY_FORMATS = {
+    "1080": "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+    "720": "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+    "480": "bv*[height<=480]+ba/b[height<=480]/bv*+ba/b",
+    "best": "bv*+ba/b",
+}
+
+
+def download_urls(urls: list[str], root: str | None = None, quality: str = "1080",
+                  subtitles: bool = True, playlist: bool = True, max_items: int = 0,
+                  transcribe: bool = False, model: str = "medium", device: str = "cuda",
+                  log=None, progress=None) -> dict:
+    """Download videos from YouTube / Vimeo / X / TikTok / direct links into the archive root.
+
+    Uses yt-dlp (handles YouTube, playlists, channels and 1000+ other sites + plain file URLs).
+    With `subtitles`, caption files are fetched and converted to Transcripts/<title>.txt.
+    """
+    global _DL_PROC, _DL_CANCEL
+    log = log or (lambda s: None)
+    progress = progress or (lambda d: None)
+    root = root or ROOT
+    if not root or not os.path.isdir(root):
+        raise RuntimeError("Open or create an archive first.")
+    urls = [u.strip() for u in urls if u.strip() and not u.strip().startswith("#")]
+    if not urls:
+        raise RuntimeError("Paste at least one URL.")
+    if ytdlp_version() is None:
+        raise RuntimeError("yt-dlp is not installed in this environment (pip install yt-dlp).")
+
+    before = set(os.listdir(root))
+    cmd = [sys.executable, "-m", "yt_dlp", "--newline", "--no-color", "--no-overwrites",
+           "--windows-filenames", "--trim-filenames", "180",
+           "-f", QUALITY_FORMATS.get(quality, QUALITY_FORMATS["1080"]),
+           "--merge-output-format", "mp4", "--remux-video", "mp4",
+           "--ffmpeg-location", os.path.dirname(FFMPEG),
+           "--retries", "5", "--fragment-retries", "5", "--concurrent-fragments", "4",
+           "--remote-components", "ejs:github",
+           "-o", os.path.join(root, "%(title)s.%(ext)s")]
+    if not playlist:
+        cmd.append("--no-playlist")
+    if max_items and max_items > 0:
+        cmd += ["--playlist-end", str(max_items)]
+    if subtitles:
+        cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", "en,en-orig",
+                "--sub-format", "vtt", "--convert-subs", "vtt"]
+    cmd += urls
+
+    log("Downloading " + (f"{len(urls)} URL(s)" if len(urls) > 1 else urls[0][:100]))
+    log("$ yt-dlp " + " ".join(cmd[3:])[:300])
+
+    _DL_CANCEL = False
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    _DL_PROC = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                encoding="utf-8", errors="replace", bufsize=1, env=env,
+                                creationflags=_NO_WIN if os.name == "nt" else 0)
+    p = _DL_PROC
+    cur_file = ""
+    errors: list[str] = []
+    pct_re = re.compile(r"^\[download\]\s+([\d.]+)% of\s+~?\S+\s+at\s+(\S+)(?:\s+ETA\s+(\S+))?")
+    try:
+        for line in p.stdout:
+            line = line.rstrip("\r\n")
+            if not line.strip():
+                continue
+            m = pct_re.match(line)
+            if m:
+                progress({"pct": float(m.group(1)), "speed": m.group(2),
+                          "eta": m.group(3) or "", "file": cur_file})
+                continue
+            if line.startswith("[download] Destination:"):
+                cur_file = os.path.basename(line.split(":", 1)[1].strip())
+                log("  ↓ " + cur_file)
+                progress({"pct": 0.0, "speed": "", "eta": "", "file": cur_file})
+            elif "has already been downloaded" in line:
+                log("  = already in archive: " + line.split("]")[-1].strip()[:90])
+            elif line.startswith(("[Merger]", "[ExtractAudio]", "[FixupM3u8]", "[FixupM4a]")):
+                log("  " + line.strip())
+            elif line.startswith("[download] Downloading item") or line.startswith("[download] Downloading playlist"):
+                log("  " + line.strip())
+            elif line.startswith("ERROR:"):
+                errors.append(line)
+                log("  " + line[:220])
+            elif "Writing video subtitles" in line:
+                log("  subtitles: " + os.path.basename(line.split(" to:")[-1].strip()))
+    finally:
+        rc = p.wait()
+        _DL_PROC = None
+
+    cancelled = _DL_CANCEL
+    if cancelled:
+        log("Download cancelled.")
+    else:
+        if p.returncode not in (0, 101) and not errors:
+            errors.append(f"yt-dlp exited with code {p.returncode}")
+
+    n_vtt = convert_vtts(root, log)
+    new_videos = [f for f in sorted(os.listdir(root))
+                  if f.lower().endswith((".mp4", ".mov", ".mkv", ".webm", ".m4v"))
+                  and f not in before and not f.startswith("_")]
+    rescan()
+    log(f"Download finished: {len(new_videos)} new video(s), {n_vtt} transcript(s) from subtitles"
+        + (f", {len(errors)} error(s)" if errors else "") + ("." if not cancelled else " (cancelled)."))
+
+    if transcribe and new_videos:
+        for v in _VIDEOS:
+            if os.path.basename(v["mp4"]) in new_videos and not v.get("has_transcript"):
+                log(f"Transcribing {v['title'][:60]} …")
+                try:
+                    transcribe_video(v, model, device, log)
+                except Exception as e:  # noqa: BLE001
+                    log(f"Transcription failed for {v['title'][:40]}: {e}")
+        rescan()
+
+    return {"downloaded": new_videos, "transcripts": n_vtt, "errors": errors, "cancelled": cancelled}
+
+
+def import_local_files(paths: list[str], root: str | None = None, log=None) -> dict:
+    """Copy local video files (plus same-name .txt/.srt transcripts) into the archive root."""
+    root = root or ROOT
+    log = log or (lambda s: None)
+    if not root:
+        raise RuntimeError("Open or create an archive first.")
+    copied, skipped = [], []
+    for src in paths:
+        if not os.path.isfile(src):
+            continue
+        name = os.path.basename(src)
+        dst = os.path.join(root, name)
+        if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src):
+            skipped.append(name)
+            continue
+        shutil.copy2(src, dst)
+        copied.append(name)
+        log(f"Imported {name}")
+        stem = os.path.splitext(src)[0]
+        for ext in (".txt", ".srt", ".vtt"):
+            side = stem + ext
+            if os.path.exists(side):
+                if ext == ".vtt":
+                    td = _transcript_dirs(root) or [os.path.join(root, "Transcripts")]
+                    os.makedirs(td[0], exist_ok=True)
+                    try:
+                        text = vtt_to_text(side)
+                        if text:
+                            open(os.path.join(td[0], name + ".txt"), "w", encoding="utf-8").write(text + "\n")
+                    except Exception:  # noqa: BLE001
+                        pass
+                else:
+                    td = _transcript_dirs(root) or [os.path.join(root, "Transcripts")]
+                    os.makedirs(td[0], exist_ok=True)
+                    shutil.copy2(side, os.path.join(td[0], os.path.splitext(name)[0] + ".txt"))
+                    log(f"  + transcript {os.path.basename(side)}")
+    rescan()
+    return {"copied": copied, "skipped": skipped}
+
+
+# ----------------------------------------------------------------------------- speaker diarization (pyannote)
+
+DIAR_MODEL = "pyannote/speaker-diarization-community-1"
+_DIAR_PIPES: dict = {}
+
+
+def diarization_status() -> tuple[bool, str]:
+    try:
+        import torch
+        import pyannote.audio as pa
+        gpu = torch.cuda.is_available()
+        return True, f"torch {torch.__version__}, pyannote.audio {pa.__version__} ({'GPU' if gpu else 'CPU'})"
+    except Exception as e:  # noqa: BLE001
+        return False, f"not installed ({type(e).__name__})"
+
+
+def _diar_pipeline(device: str | None = None):
+    import torch
+    from pyannote.audio import Pipeline
+    dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    key = (DIAR_MODEL, dev)
+    if key not in _DIAR_PIPES:
+        pipe = Pipeline.from_pretrained(DIAR_MODEL)
+        pipe.to(torch.device(dev))
+        _DIAR_PIPES[key] = pipe
+    return _DIAR_PIPES[key]
+
+
+def _speakers_path(v: dict) -> str:
+    return os.path.join(STUDIO, "speakers", slug(v["title"], 48) + ".json")
+
+
+def speaker_summary(v: dict) -> dict | None:
+    """Speaker sidecar written by diarize_video, or None."""
+    j = read_json(_speakers_path(v))
+    if isinstance(j, dict) and j.get("speakers"):
+        return j
+    return None
+
+
+def _word_text(ws: list[dict]) -> str:
+    txt = "".join(w["w"] for w in ws)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None, progress=None) -> dict:
+    """Who spoke when: pyannote diarization aligned to Whisper word timestamps.
+
+    Writes build/studio/speakers/<tag>.json (turns, per-speaker talk time, paragraph segments)
+    and rewrites the transcript as speaker-labelled paragraphs ("SPEAKER_1: ...").
+    """
+    log = log or (lambda s: None)
+    progress = progress or (lambda d: None)
+    ok, st = diarization_status()
+    if not ok:
+        raise RuntimeError("Speaker detection needs pyannote.audio + torch in this venv (" + st + ")")
+    import numpy as np
+    import torch
+    import soundfile as sf
+
+    # word-level text (cached full ASR; transcribe if this video has never been done)
+    tag = slug(v["title"], 48)
+    cache = os.path.join(ASR_DIR, f"{tag}__full.json")
+    words = read_json(cache) if os.path.exists(cache) else None
+    if not words:
+        # no plain transcript: the speaker-labelled one is written below in a single pass
+        words = transcribe_video(v, model, device, log, write_txt=False)
+    dur = float((v.get("probe") or {}).get("dur") or 0.0) or float(words[-1]["e"])
+
+    log(f"Detecting speakers in “{v['title'][:60]}” ({fmt_time(dur)}) …")
+    progress({"pct": 5, "file": v["title"], "speed": "loading diarization model", "eta": ""})
+    pipe = _diar_pipeline("cuda" if torch.cuda.is_available() else "cpu")
+
+    progress({"pct": 15, "file": v["title"], "speed": "diarizing", "eta": ""})
+    wav = os.path.join(WAV_DIR, f"_{tag}_diar.wav")
+    core._extract(v["mp4"], wav)
+    a, sr = sf.read(wav, dtype="float32", always_2d=True)
+    try:
+        os.remove(wav)
+    except OSError:
+        pass
+    mono = np.ascontiguousarray(a.mean(axis=1), dtype=np.float32)
+    t_start = time.time()
+    with torch.inference_mode():
+        out = pipe({"waveform": torch.from_numpy(mono).reshape(1, -1), "sample_rate": sr})
+    elapsed = time.time() - t_start
+    ann = getattr(out, "exclusive_speaker_diarization", None)
+    if ann is None:
+        ann = getattr(out, "speaker_diarization", out)
+
+    turns = []
+    try:
+        iterator = list(ann)
+    except TypeError:
+        iterator = [(seg, lab) for seg, _, lab in ann.itertracks(yield_label=True)]
+    for item in iterator:
+        seg, lab = item[0], item[-1]
+        turns.append({"start": round(float(seg.start), 2), "end": round(float(seg.end), 2),
+                      "raw": str(lab)})
+    if not turns:
+        raise RuntimeError("No speech turns found in this file.")
+    turns.sort(key=lambda t: t["start"])
+
+    # rename speakers by first appearance: SPEAKER_1, SPEAKER_2, ...
+    order: list[str] = []
+    for t in turns:
+        if t["raw"] not in order:
+            order.append(t["raw"])
+    mapping = {raw: f"SPEAKER_{i + 1}" for i, raw in enumerate(order)}
+    for t in turns:
+        t["speaker"] = mapping[t["raw"]]
+
+    # assign each Whisper word to the diarization turn it overlaps most
+    def best_turn(s: float, e: float) -> int:
+        best, bi = 0.0, -1
+        for i, t in enumerate(turns):
+            ov = min(e, t["end"]) - max(s, t["start"])
+            if ov > best:
+                best, bi = ov, i
+        return bi
+
+    tagged = []
+    for w in words:
+        bi = best_turn(w["s"], w["e"])
+        spk = turns[bi]["speaker"] if bi >= 0 else (tagged[-1]["spk"] if tagged else turns[0]["speaker"])
+        tagged.append({**w, "spk": spk})
+
+    # paragraph segments: same speaker, gap < 1.5 s, hard cap 40 s
+    segs: list[dict] = []
+    cur: list[dict] = []
+    for w in tagged:
+        if cur and (w["spk"] != cur[-1]["spk"] or w["s"] - cur[-1]["e"] > 1.5
+                    or w["e"] - cur[0]["s"] > 40.0):
+            segs.append({"speaker": cur[0]["spk"], "start": round(cur[0]["s"], 2),
+                         "end": round(cur[-1]["e"], 2), "text": _word_text(cur)})
+            cur = []
+        cur.append(w)
+    if cur:
+        segs.append({"speaker": cur[0]["spk"], "start": round(cur[0]["s"], 2),
+                     "end": round(cur[-1]["e"], 2), "text": _word_text(cur)})
+    segs = [s_ for s_ in segs if s_["text"]]
+
+    talk = {mapping[raw]: 0.0 for raw in order}
+    for t in turns:
+        talk[t["speaker"]] += max(0.0, t["end"] - t["start"])
+    total_talk = sum(talk.values()) or 1.0
+    words_per = {spk: 0 for spk in talk}
+    for w in tagged:
+        words_per[w["spk"]] = words_per.get(w["spk"], 0) + 1
+    speakers = [{"label": spk, "raw": raw, "talk": round(talk[spk], 1),
+                 "share": round(100.0 * talk[spk] / total_talk, 1), "words": words_per.get(spk, 0)}
+                for spk, raw in zip([mapping[r] for r in order], order)]
+
+    # speaker-labelled transcript
+    body = "\n\n".join(f"{s_['speaker']}: {s_['text']}" for s_ in segs)
+    td = _transcript_dirs(ROOT)
+    out_dir = td[0] if td else os.path.join(ROOT, "Transcripts")
+    os.makedirs(out_dir, exist_ok=True)
+    tpath = os.path.join(out_dir, os.path.splitext(os.path.basename(v["mp4"]))[0] + ".txt")
+    if os.path.exists(tpath):
+        bak = os.path.splitext(tpath)[0] + ".orig.txt"
+        if not os.path.exists(bak):
+            shutil.copy2(tpath, bak)
+    with open(tpath, "w", encoding="utf-8") as fh:
+        fh.write(body + "\n")
+    v["txt"] = tpath
+    v["has_transcript"] = True
+
+    meta = {"title": v["title"], "mp4": v["mp4"], "model": DIAR_MODEL,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "dur": round(dur, 1),
+            "speaker_count": len(speakers), "speakers": speakers,
+            "turns": turns, "segments": segs, "transcript": tpath}
+    write_json(_speakers_path(v), meta)
+    progress({"pct": 100, "file": v["title"], "speed": "", "eta": ""})
+    log(f"Speakers: {len(speakers)} — " + ", ".join(f"{s_['label']} {s_['share']}%" for s_ in speakers)
+        + f"  ({len(segs)} paragraphs, diarized in {elapsed:.0f}s)")
+    meta["elapsed"] = round(elapsed, 1)
+    return meta
+
+
+# ----------------------------------------------------------------------------- speaker naming + batch transcription
+
+def known_speaker_names() -> list[str]:
+    """Names already given to speakers in this workspace or remembered from earlier sessions."""
+    names = [n for n in load_config().get("speaker_names", []) if isinstance(n, str) and n.strip()]
+    sdir = os.path.join(STUDIO, "speakers") if STUDIO else None
+    if sdir and os.path.isdir(sdir):
+        for f in sorted(os.listdir(sdir)):
+            if not f.endswith(".json"):
+                continue
+            j = read_json(os.path.join(sdir, f)) or {}
+            for sp in j.get("speakers", []):
+                lab = (sp.get("label") or "").strip()
+                if lab and not re.fullmatch(r"SPEAKER_\d+", lab) and lab not in names:
+                    names.append(lab)
+    return names
+
+
+def rename_speakers(v: dict, mapping: dict, log=None) -> dict:
+    """Rename SPEAKER_n labels to real names: updates the sidecar, the transcript and the suggestions."""
+    log = log or (lambda s: None)
+    j = read_json(_speakers_path(v))
+    if not isinstance(j, dict) or not j.get("speakers"):
+        raise RuntimeError("No speaker data for this video yet — transcribe it with 'text + speaker labels' first.")
+    m = {k: str(x).strip() for k, x in (mapping or {}).items() if x is not None and str(x).strip()}
+    if not m:
+        return j
+
+    def nm(lab: str) -> str:
+        return m.get(lab, lab)
+
+    for sp in j["speakers"]:
+        sp["label"] = nm(sp["label"])
+    for t in j.get("turns", []):
+        t["speaker"] = nm(t.get("speaker", ""))
+    for seg in j.get("segments", []):
+        seg["speaker"] = nm(seg.get("speaker", ""))
+    j["renamed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    write_json(_speakers_path(v), j)
+
+    body = "\n\n".join(f"{seg['speaker']}: {seg['text']}" for seg in j.get("segments", []))
+    tpath = j.get("transcript")
+    if not tpath:
+        td = _transcript_dirs(ROOT)
+        out_dir = td[0] if td else os.path.join(ROOT, "Transcripts")
+        os.makedirs(out_dir, exist_ok=True)
+        tpath = os.path.join(out_dir, os.path.splitext(os.path.basename(v["mp4"]))[0] + ".txt")
+        j["transcript"] = tpath
+        write_json(_speakers_path(v), j)
+    with open(tpath, "w", encoding="utf-8") as fh:
+        fh.write(body + "\n")
+    v["txt"] = tpath
+    v["has_transcript"] = True
+
+    cfg = load_config()
+    names = [n for n in cfg.get("speaker_names", []) if isinstance(n, str)]
+    for new in m.values():
+        if new not in names and not re.fullmatch(r"SPEAKER_\d+", new):
+            names.append(new)
+    cfg["speaker_names"] = names[-40:]
+    save_config(cfg)
+    log("Speaker names: " + ", ".join(f"{k} → {val}" for k, val in m.items()))
+    return j
+
+
+def transcribe_many(videos: list[dict], model: str = "medium", device: str = "cuda",
+                    speakers: bool = True, log=None, progress=None) -> list[dict]:
+    """Transcribe (and optionally diarize) a list of videos one after another."""
+    log = log or (lambda s: None)
+    progress = progress or (lambda d: None)
+    results = []
+    n = len(videos)
+    for i, v in enumerate(videos):
+        progress({"index": i + 1, "total": n, "title": v["title"]})
+        log(f"[{i + 1}/{n}] {v['title'][:70]}")
+        # with speakers on, never write a speaker-less transcript first: diarize_video writes the
+        # labelled one directly (and only backs up a transcript that already existed)
+        words = transcribe_video(v, model, device, log, write_txt=not speakers)
+        res = {"title": v["title"], "mp4": v["mp4"], "words": len(words), "speakers": None}
+        if speakers:
+            res["speakers"] = diarize_video(v, model, device, log)["speakers"]
+        results.append(res)
+    log(f"Batch finished: {n} video(s) — {sum(r['words'] for r in results)} words"
+        + (f", speakers in {sum(1 for r in results if r.get('speakers'))}/{n}" if speakers else ""))
+    return results
