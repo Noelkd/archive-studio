@@ -84,15 +84,17 @@ class VideoPlayer(QWidget):
         self.player.playbackStateChanged.connect(self._on_state)
         self._pending_seek_ms: int | None = None
         self._loop_range: tuple[int, int] | None = None
+        self._path: str | None = None
 
     # ---------------------------------------------------------------- api
     def load(self, path: str, start: float = 0.0, autoplay: bool = False, loop_range=None):
         if not path or not os.path.exists(path):
             return
         self.player.stop()
+        self._path = os.path.abspath(path)
         self._pending_seek_ms = int(max(0.0, start) * 1000)
         self._loop_range = (int(loop_range[0] * 1000), int(loop_range[1] * 1000)) if loop_range else None
-        self.player.setSource(QUrl.fromLocalFile(os.path.abspath(path)))
+        self.player.setSource(QUrl.fromLocalFile(self._path))
         self._full_name = os.path.basename(path) + f"   (start {fmt_tc(start)})"
         self.lbl_name.setToolTip(path)
         self._refresh_elide()
@@ -101,6 +103,17 @@ class VideoPlayer(QWidget):
             self.player.play()
         else:
             self._autoplay = False
+
+    def seek_and_play(self, seconds: float, path: str | None = None):
+        """Jump to `seconds` and play. Loads `path` first if it is not the current media."""
+        seconds = max(0.0, float(seconds))
+        if path and os.path.abspath(path) != self._path:
+            self.load(path, start=seconds, autoplay=True)
+            return
+        self._pending_seek_ms = None
+        self._loop_range = None
+        self.set_position(seconds)
+        self.player.play()
 
     def toggle_play(self):
         if self.player.playbackState() == QMediaPlayer.PlayingState:

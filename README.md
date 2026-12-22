@@ -54,7 +54,10 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
 - **Import & Download** — create a new archive, download videos from YouTube (playlists and
   channels too) or other sites, or import files from your PC. Subtitles become transcripts.
 - **Videos & Transcripts** — browse your videos, transcribe one or many, label speakers and
-  give them names, read and search transcripts, preview a video and cut a range.
+  give them names, read and search transcripts, preview a video and cut a range. Click any
+  paragraph in a transcript and the preview jumps to that moment and plays (timings are saved
+  when the transcript is made, from Whisper or from downloaded subtitles; speaker-labelled
+  paragraphs jump too).
 - **Title Cards** — make 1080p title cards, quote beats and "what follows" tiles, with a live
   preview.
 - **Search & Cut** — type a phrase you remember; the app finds where it was said and cuts it

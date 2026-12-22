@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
                                QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget,
-                               QTableWidgetItem, QTableWidgetSelectionRange, QVBoxLayout, QWidget)
+                               QTableWidgetItem, QTableWidgetSelectionRange, QTextEdit,
+                               QVBoxLayout, QWidget)
 
 from . import bridge as br
 from .page_search import TREATMENTS
@@ -201,6 +202,10 @@ class VideosPage(QWidget):
         self.txt.setReadOnly(True)
         self.txt.setLineWrapMode(QPlainTextEdit.WidgetWidth)
         self.txt.setStyleSheet("font-family:Consolas,monospace; font-size:10pt;")
+        self.txt.setToolTip("Click a paragraph to jump the preview video to that moment")
+        self.txt.viewport().installEventFilter(self)
+        self._tr_segments: list[dict] = []
+        self._tr_ranges: list[tuple[int, int, dict]] = []
 
         find_row = QHBoxLayout()
         find_row.addWidget(self.ed_find, 1)
@@ -334,9 +339,15 @@ class VideosPage(QWidget):
         sp = br.speaker_summary(v)
         sp_txt = ("   ·   " + ", ".join(f"{s['label']} {s['share']}%" for s in sp["speakers"])) if sp else ""
         self.btn_names.setEnabled(bool(sp))
+        self._tr_segments, self._tr_ranges = [], []
         if text:
             self.txt.setPlainText(text)
-            self.lbl_tr.setText(f"Transcript — {len(text):,} chars" + sp_txt)
+            segs = br.transcript_segments(v) or []
+            self._tr_segments = segs
+            self._tr_ranges = self._build_ranges(text, segs)
+            hint = "   ·   click a paragraph to jump the video there" if self._tr_ranges else \
+                   "   ·   no timings for this transcript yet — retranscribe to enable click-to-jump"
+            self.lbl_tr.setText(f"Transcript — {len(text):,} chars" + sp_txt + hint)
             self.ed_find.setEnabled(True)
         else:
             self.txt.setPlainText("No transcript for this video yet.\n\n"
@@ -344,6 +355,67 @@ class VideosPage(QWidget):
                                   "or go to Search & Cut and press “Locate (ASR)”: both transcribe on demand.")
             self.lbl_tr.setText("Transcript — none yet")
             self.ed_find.setEnabled(False)
+        self.txt.setExtraSelections([])
+        self.txt.viewport().setCursor(Qt.PointingHandCursor if self._tr_ranges else Qt.IBeamCursor)
+
+    @staticmethod
+    def _build_ranges(text: str, segs: list[dict]) -> list[tuple[int, int, dict]]:
+        """Locate each timed paragraph inside the displayed transcript text."""
+        out: list[tuple[int, int, dict]] = []
+        pos = 0
+        for seg in segs:
+            body = (seg.get("text") or "").strip()
+            if not body:
+                continue
+            spk = seg.get("speaker")
+            para = f"{spk}: {body}" if spk else body
+            i = text.find(para, pos)
+            if i >= 0:
+                j = i + len(para)
+            else:
+                i = text.find(body, pos)              # tolerate a differing speaker prefix / layout
+                if i < 0:
+                    continue
+                j = i + len(body)
+            out.append((i, j, seg))
+            pos = j
+        return out
+
+    # ---------------------------------------------------------------- click-to-seek in the transcript
+    def eventFilter(self, obj, event):
+        if (obj is self.txt.viewport() and event.type() == QEvent.MouseButtonRelease
+                and event.button() == Qt.LeftButton and self._tr_ranges):
+            if not self.txt.textCursor().hasSelection():
+                cur = self.txt.cursorForPosition(event.pos())
+                self._jump_to_cursor(cur.position())
+        return super().eventFilter(obj, event)
+
+    def _jump_to_cursor(self, pos: int):
+        """Seek the preview video to the timed paragraph under (or nearest to) a transcript click."""
+        if not self._tr_ranges or not self._current:
+            return
+        best = None
+        for a, b, seg in self._tr_ranges:
+            if a <= pos <= b:
+                best = (a, b, seg)
+                break
+        if best is None:      # clicked in the blank space between paragraphs -> nearest paragraph
+            best = min(self._tr_ranges, key=lambda r: min(abs(pos - r[0]), abs(pos - r[1])))
+        a, b, seg = best
+        start = float(seg.get("start") or 0.0)
+        self.player.seek_and_play(max(0.0, start - 0.25), self._current["mp4"])
+        sel = QTextEdit.ExtraSelection()
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor(224, 160, 48, 70))
+        c = QTextCursor(self.txt.document())
+        c.setPosition(a)
+        c.setPosition(b, QTextCursor.KeepAnchor)
+        sel.cursor = c
+        sel.format = fmt
+        self.txt.setExtraSelections([sel])
+        who = seg.get("speaker")
+        self.win.status_msg(f"▶ {br.fmt_time(start)} — " + (f"{who}: " if who else "") +
+                            (seg.get("text") or "")[:80])
 
     # ---------------------------------------------------------------- transcript find/send
     def _find(self):

@@ -528,7 +528,20 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
         write_json(cache, words)
     if write_txt and (not v.get("txt") or not os.path.exists(v["txt"])):
         p = _write_transcript_from_words(v, words)
+        save_segments(v, _paragraphs_from_words(words))       # lets the UI click-to-seek
         log(f"Transcript written: {p}")
+    elif write_txt and v.get("txt") and os.path.exists(v["txt"]) \
+            and not os.path.exists(_segments_path(v)) and not os.path.exists(_speakers_path(v)):
+        # transcript made before timings were stored: add them if it matches this ASR output
+        segs = _paragraphs_from_words(words)
+        asr_text = re.sub(r"\s+", " ", " ".join(s_["text"] for s_ in segs)).strip()
+        try:
+            existing = re.sub(r"\s+", " ", open(v["txt"], encoding="utf-8", errors="replace").read()).strip()
+        except OSError:
+            existing = ""
+        if existing and asr_text and (existing == asr_text or existing[:400] == asr_text[:400]):
+            save_segments(v, segs)
+            log("Transcript timings saved (click a paragraph to jump the video).")
     return words
 
 
@@ -1186,36 +1199,63 @@ def ytdlp_version() -> str | None:
         return None
 
 
-_VTT_TIME = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?\.\d{3}\s+-->")
+_VTT_TIME = re.compile(r"^\d{1,2}:\d{2}(:\d{2})?[.,]\d{3}\s+-->")
 
 
-def vtt_to_text(path: str) -> str:
-    """Convert a WebVTT caption file (manual or YouTube auto-generated) to clean plain text."""
+def _vtt_ts(s: str) -> float:
+    s = s.replace(",", ".")
+    parts = [float(x) for x in s.split(":")]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return parts[0]
+
+
+def vtt_to_segments(path: str) -> list[dict]:
+    """Convert a WebVTT caption file (manual or YouTube auto-generated) to timed text segments
+    [{start, end, text}, ...]; rolling auto-captions are de-duplicated."""
     raw = open(path, encoding="utf-8", errors="replace").read().splitlines()
-    out: list[str] = []
+    out: list[dict] = []
+
+    def add(start: float, end: float, text: str):
+        """Append a caption line, folding in the repeats/partials of rolling auto-captions."""
+        if out and (text == out[-1]["text"] or (len(out) >= 2 and
+                   text == out[-2]["text"] + " " + out[-1]["text"])):
+            out[-1]["end"] = max(out[-1]["end"], round(end, 2))
+            return
+        if out and out[-1]["text"].endswith(text) and len(text) > 3:
+            out[-1]["end"] = max(out[-1]["end"], round(end, 2))
+            return
+        if out and text.startswith(out[-1]["text"]) and len(out[-1]["text"]) > 3:
+            out[-1]["text"] = text                        # the same cue grown by a word
+            out[-1]["end"] = max(out[-1]["end"], round(end, 2))
+            return
+        out.append({"start": round(start, 2), "end": round(end, 2), "text": text})
+
+    t0, t1 = 0.0, 0.0
     for ln in raw:
         s = ln.strip()
         if not s or s.upper().startswith(("WEBVTT", "KIND:", "LANGUAGE:", "NOTE", "STYLE")):
             continue
-        if _VTT_TIME.match(s) or s.isdigit():
+        if _VTT_TIME.match(s):
+            a, b = s.split("-->", 1)
+            t0, t1 = _vtt_ts(a.strip()), _vtt_ts(b.strip().split()[0])
             continue
-        s = re.sub(r"<[^>]+>", "", s)                 # <c>, <00:00:01.000> tags
+        if s.isdigit():
+            continue                                        # cue number
+        s = re.sub(r"<[^>]+>", "", s)                       # <c>, <00:00:01.000> tags
         s = s.replace("&amp;", "&").replace("&gt;", ">").replace("&lt;", "<").replace("&#39;", "'")
         s = " ".join(s.split())
-        if not s:
-            continue
-        # rolling auto-captions repeat the previous lines: skip anything already emitted recently
-        if out and (s == out[-1] or (len(out) >= 2 and s == " ".join(out[-2:]))):
-            continue
-        if out and out[-1].endswith(s) and len(s) > 3:
-            continue
-        if out and s.startswith(out[-1]) and len(out[-1]) > 3:
-            out[-1] = s                # the same cue grown by a word
-            continue
-        out.append(s)
-    text = " ".join(out)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+        if s:
+            add(t0, t1, s)
+    return out
+
+
+def vtt_to_text(path: str) -> str:
+    """Convert a WebVTT caption file (manual or YouTube auto-generated) to clean plain text."""
+    text = " ".join(s["text"] for s in vtt_to_segments(path))
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def convert_vtts(root: str | None = None, log=None) -> int:
@@ -1237,7 +1277,8 @@ def convert_vtts(root: str | None = None, log=None) -> int:
                 stem = stem[: -len(suf)]
                 break
         try:
-            text = vtt_to_text(src)
+            segs = vtt_to_segments(src)
+            text = re.sub(r"\s+", " ", " ".join(s["text"] for s in segs)).strip()
             if not text:
                 continue
             td = _transcript_dirs(root)
@@ -1246,9 +1287,12 @@ def convert_vtts(root: str | None = None, log=None) -> int:
             dst = os.path.join(out_dir, stem + ".txt")
             with open(dst, "w", encoding="utf-8") as fh:
                 fh.write(text + "\n")
+            # timings sidecar keyed by the transcript's title, so clicks in the UI can seek
+            if STUDIO:
+                save_segments({"title": stem, "mp4": ""}, segs, source="subtitles")
             os.remove(src)
             n += 1
-            log(f"Transcript from subtitles: {os.path.basename(dst)}  ({len(text):,} chars)")
+            log(f"Transcript from subtitles: {os.path.basename(dst)}  ({len(text):,} chars, {len(segs)} timed lines)")
         except Exception as e:  # noqa: BLE001
             log(f"Could not convert {f}: {e}")
     return n
@@ -1467,6 +1511,52 @@ def speaker_summary(v: dict) -> dict | None:
     return None
 
 
+def speaker_segments(v: dict) -> list[dict] | None:
+    """Timed transcript paragraphs [{speaker, start, end, text}, ...] from the speaker sidecar."""
+    meta = speaker_summary(v)
+    segs = (meta or {}).get("segments") or []
+    return segs or None
+
+
+def _segments_path(v: dict) -> str:
+    """Timings sidecar for any transcript (speaker-labelled or plain): build/studio/segments/<tag>.json."""
+    return os.path.join(STUDIO, "segments", slug(v["title"], 48) + ".json")
+
+
+def save_segments(v: dict, segments: list[dict], source: str = "whisper"):
+    if not STUDIO or not segments:
+        return
+    write_json(_segments_path(v), {"title": v.get("title", ""), "mp4": v.get("mp4", ""),
+                                   "source": source, "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "segments": segments})
+
+
+def transcript_segments(v: dict) -> list[dict] | None:
+    """Timed paragraphs for a transcript: speaker sidecar first, then the plain timings sidecar."""
+    segs = speaker_segments(v)
+    if segs:
+        return segs
+    j = read_json(_segments_path(v))
+    segs = j.get("segments") if isinstance(j, dict) else None
+    return segs or None
+
+
+def _paragraphs_from_words(words: list[dict], gap: float = 1.0, max_len: float = 18.0) -> list[dict]:
+    """Group word timestamps into timed paragraphs (no speaker labels); pause > 1 s or 18 s max."""
+    segs: list[dict] = []
+    cur: list[dict] = []
+    for w in words:
+        if cur and (w["s"] - cur[-1]["e"] > gap or (w["e"] - cur[0]["s"]) > max_len):
+            segs.append({"start": round(cur[0]["s"], 2), "end": round(cur[-1]["e"], 2),
+                         "text": _word_text(cur)})
+            cur = []
+        cur.append(w)
+    if cur:
+        segs.append({"start": round(cur[0]["s"], 2), "end": round(cur[-1]["e"], 2),
+                     "text": _word_text(cur)})
+    return [s for s in segs if s["text"]]
+
+
 def _word_text(ws: list[dict]) -> str:
     txt = "".join(w["w"] for w in ws)
     return re.sub(r"\s+", " ", txt).strip()
@@ -1600,6 +1690,7 @@ def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None
             "speaker_count": len(speakers), "speakers": speakers,
             "turns": turns, "segments": segs, "transcript": tpath}
     write_json(_speakers_path(v), meta)
+    save_segments(v, segs)                                     # generic timings sidecar too
     progress({"pct": 100, "file": v["title"], "speed": "", "eta": ""})
     log(f"Speakers: {len(speakers)} — " + ", ".join(f"{s_['label']} {s_['share']}%" for s_ in speakers)
         + f"  ({len(segs)} paragraphs, diarized in {elapsed:.0f}s)")
