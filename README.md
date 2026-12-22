@@ -112,6 +112,8 @@ Not in git: `venv/`, `ffmpeg/ffmpeg*`, `build/`, caches, local settings — setu
   `%LOCALAPPDATA%\Archive Studio\config.json` (Windows) or
   `~/.config/Archive Studio/config.json` (Linux).
 - ffmpeg is looked up in `ffmpeg/` next to the app, then `<archive>/tools/ffmpeg/`, then `PATH`.
-- Whisper model/device is selectable per page (`medium` on GPU by default).
+- Transcription options (Whisper model, device, and whether transcripts get speaker labels)
+  live in **Settings → Transcription settings…** (Ctrl+,), stored in the config file. The pages
+  just have the Transcribe / Locate buttons. Defaults: `medium` on `cuda`, speaker labels on.
 - CI runs the smoke test on Linux (offscreen GUI, card rendering with fallback fonts, cuts,
   assembly) as well as compile/import checks.

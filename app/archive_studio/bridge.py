@@ -110,6 +110,32 @@ core.get_model = _get_model  # lets the UI switch model/device without a restart
 
 # ----------------------------------------------------------------------------- config
 
+# Transcription settings (edited in Settings -> Transcription settings, stored in config.json)
+TR_MODELS = ["medium", "small.en", "large-v3", "large-v2", "base.en"]
+TR_DEVICES = ["cuda", "cpu"]
+TR_MODES = [("Text only", "text"), ("Text + speaker labels", "speakers")]
+
+
+def tr_settings() -> dict:
+    """Current transcription options: {'model', 'device', 'mode'} (mode is 'text' or 'speakers')."""
+    cfg = load_config()
+    model = cfg.get("whisper_model") if cfg.get("whisper_model") in TR_MODELS else "medium"
+    device = cfg.get("whisper_device") if cfg.get("whisper_device") in TR_DEVICES else "cuda"
+    mode = cfg.get("transcribe_mode") if cfg.get("transcribe_mode") in ("text", "speakers") else "speakers"
+    return {"model": model, "device": device, "mode": mode}
+
+
+def save_tr_settings(model: str | None = None, device: str | None = None, mode: str | None = None):
+    cfg = load_config()
+    if model in TR_MODELS:
+        cfg["whisper_model"] = model
+    if device in TR_DEVICES:
+        cfg["whisper_device"] = device
+    if mode in ("text", "speakers"):
+        cfg["transcribe_mode"] = mode
+    save_config(cfg)
+
+
 def load_config() -> dict:
     try:
         with open(CONFIG_PATH, encoding="utf-8") as fh:

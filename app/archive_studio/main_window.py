@@ -307,6 +307,11 @@ class MainWindow(QMainWindow):
         act_log = self.log_dock.toggleViewAction()
         act_log.setText("Task log")
         m_view.addAction(act_log)
+        m_settings = self.menuBar().addMenu("&Settings")
+        act_tr = QAction("Transcription settings…", self)
+        act_tr.setShortcut("Ctrl+,")
+        act_tr.triggered.connect(self.open_settings)
+        m_settings.addAction(act_tr)
         m_help = self.menuBar().addMenu("&Help")
         act_about = QAction("About", self)
         act_about.triggered.connect(self._about)
@@ -315,6 +320,17 @@ class MainWindow(QMainWindow):
         self.append_log(f"{APP_NAME} ready.")
         self.download_page.set_workspace(None)
         self._show_workspace(False)
+
+    def open_settings(self):
+        """Settings → Transcription settings: Whisper model, device, speaker-label mode."""
+        from .settings_dialog import SettingsDialog
+        dlg = SettingsDialog(self)
+        if dlg.exec():
+            st = br.tr_settings()
+            msg = ("Settings saved — Whisper " + st["model"] + " · " + st["device"] + " · " +
+                   ("speaker labels" if st["mode"] == "speakers" else "text only"))
+            self.status_msg(msg)
+            self.append_log(msg)
 
     # ------------------------------------------------------------------ workspace
     def _show_workspace(self, on: bool):

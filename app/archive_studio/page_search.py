@@ -60,10 +60,6 @@ class SearchPage(QWidget):
             self.cmb_treat.addItem(label)
         self.chk_flip = QCheckBox("Upside-down source (rotate 180°)")
         self.chk_flip.setToolTip("Applies hflip+vflip before scaling (for phone footage filmed upside down)")
-        self.cmb_model = QComboBox()
-        self.cmb_model.addItems(["medium", "small.en", "large-v3", "large-v2", "base.en"])
-        self.cmb_device = QComboBox()
-        self.cmb_device.addItems(["cuda", "cpu"])
         self.chk_add = QCheckBox("Add to timeline after cut")
         self.chk_add.setChecked(True)
 
@@ -74,10 +70,6 @@ class SearchPage(QWidget):
         row2.addWidget(self.cmb_treat, 1)
         row2.addWidget(self.chk_flip)
         row3 = QHBoxLayout()
-        row3.addWidget(QLabel("Whisper model:"))
-        row3.addWidget(self.cmb_model)
-        row3.addWidget(self.cmb_device)
-        row3.addSpacing(16)
         row3.addWidget(self.chk_add)
         row3.addStretch()
 
@@ -203,8 +195,9 @@ class SearchPage(QWidget):
         if not phrase:
             return
         hint = self.ed_hint.text().strip() or None
+        st = br.tr_settings()
         self.win.run_task("Locating phrase (Whisper ASR)", br.locate_phrase, self._locate_done,
-                          phrase, hint, self.cmb_model.currentText(), self.cmb_device.currentText())
+                          phrase, hint, st["model"], st["device"])
 
     def _locate_done(self, res):
         self.cands = res
@@ -243,9 +236,10 @@ class SearchPage(QWidget):
         hint = self.ed_hint.text().strip() or None
         cands = self.cands if (self.cands and self._cand_phrase == phrase) else None
         chosen = max(0, self.tbl_cands.currentRow()) if cands else 0
+        st = br.tr_settings()
         self.win.run_task("Cutting + verifying clip", br.cut_phrase_clip, self._cut_done,
-                          phrase, name, hint, treat, self.cmb_model.currentText(),
-                          self.cmb_device.currentText(), self.chk_flip.isChecked(), cands, chosen)
+                          phrase, name, hint, treat, st["model"], st["device"],
+                          self.chk_flip.isChecked(), cands, chosen)
 
     def _cut_done(self, meta):
         self.win.refresh_library()

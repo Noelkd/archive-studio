@@ -21,8 +21,6 @@ from . import bridge as br
 from .page_search import TREATMENTS
 from .player import VideoPlayer
 
-MODES = [("Text only", False), ("Text + speaker labels", True)]
-
 
 class NameSpeakersDialog(QDialog):
     """Assign a real name to each detected speaker of one video."""
@@ -175,18 +173,6 @@ class VideosPage(QWidget):
         btn_send = QPushButton("Send selection → Search & Cut")
         btn_send.clicked.connect(self._send)
 
-        self.cmb_model = QComboBox()
-        self.cmb_model.addItems(["medium", "small.en", "large-v3", "large-v2", "base.en"])
-        self.cmb_device = QComboBox()
-        self.cmb_device.addItems(["cuda", "cpu"])
-        diar_ok, diar_msg = br.diarization_status()
-        self.cmb_mode = QComboBox()
-        self.cmb_mode.addItems([m[0] for m in MODES])
-        self.cmb_mode.setCurrentIndex(1 if diar_ok else 0)
-        self.cmb_mode.setEnabled(diar_ok)
-        self.cmb_mode.setToolTip(
-            ("Speaker labels use pyannote (" + diar_msg + ") — applied on top of the Whisper words")
-            if diar_ok else "Speaker labels need pyannote.audio + torch in the venv: " + diar_msg)
         self.btn_transcribe = QPushButton("Transcribe selected")
         self.btn_transcribe.setToolTip("Transcribe the selected video(s) — Ctrl/Shift-click rows to pick several")
         self.btn_transcribe.clicked.connect(self._transcribe)
@@ -213,16 +199,14 @@ class VideosPage(QWidget):
         find_row.addSpacing(14)
         find_row.addWidget(btn_send)
         tr_row = QHBoxLayout()
-        tr_row.addWidget(QLabel("Whisper:"))
-        tr_row.addWidget(self.cmb_model)
-        tr_row.addWidget(self.cmb_device)
-        tr_row.addSpacing(8)
-        tr_row.addWidget(QLabel("Mode:"))
-        tr_row.addWidget(self.cmb_mode)
         tr_row.addWidget(self.btn_transcribe)
         tr_row.addWidget(self.btn_missing)
         tr_row.addWidget(self.btn_names)
         tr_row.addStretch()
+        lbl_opts = QLabel("Options: Settings → Transcription settings…")
+        lbl_opts.setStyleSheet("color:#777; font-size:8.5pt;")
+        self.lbl_tr_opts = lbl_opts
+        tr_row.addWidget(lbl_opts)
 
         bottom_right = QWidget()
         brv = QVBoxLayout(bottom_right)
@@ -351,8 +335,9 @@ class VideosPage(QWidget):
             self.ed_find.setEnabled(True)
         else:
             self.txt.setPlainText("No transcript for this video yet.\n\n"
-                                  "Press “Transcribe selected” (Mode: Text only or Text + speaker labels) — "
-                                  "or go to Search & Cut and press “Locate (ASR)”: both transcribe on demand.")
+                                  "Press “Transcribe selected” — Whisper model, device and speaker labels "
+                                  "are in Settings → Transcription settings… — or go to Search & Cut and "
+                                  "press “Locate (ASR)”: both transcribe on demand.")
             self.lbl_tr.setText("Transcript — none yet")
             self.ed_find.setEnabled(False)
         self.txt.setExtraSelections([])
@@ -470,7 +455,11 @@ class VideosPage(QWidget):
         if not vids:
             QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
-        speakers = MODES[self.cmb_mode.currentIndex()][1]
+        st = br.tr_settings()
+        speakers = st["mode"] == "speakers"
+        if speakers and not br.diarization_status()[0]:
+            speakers = False
+            self.win.log("Speaker labels are unavailable here — transcribing as text only.")
         have = [v for v in vids if v.get("has_transcript")]
         if speakers and have:
             if QMessageBox.question(self, "Re-run with speaker labels?",
@@ -482,8 +471,7 @@ class VideosPage(QWidget):
         if len(vids) == 1:
             label += f": {vids[0]['title'][:40]}"
         self.win.run_task(label, self._batch_job, self._transcribed, vids,
-                          self.cmb_model.currentText(), self.cmb_device.currentText(), speakers,
-                          on_progress=self._progress)
+                          st["model"], st["device"], speakers, on_progress=self._progress)
 
     def _transcribe_missing(self):
         vids = [v for v in self.filtered if not v.get("has_transcript")]
@@ -493,10 +481,13 @@ class VideosPage(QWidget):
         if QMessageBox.question(self, "Transcribe all missing",
                                 f"Transcribe {len(vids)} video(s) that have no transcript yet?") != QMessageBox.Yes:
             return
-        speakers = MODES[self.cmb_mode.currentIndex()][1]
+        st = br.tr_settings()
+        speakers = st["mode"] == "speakers"
+        if speakers and not br.diarization_status()[0]:
+            speakers = False
+            self.win.log("Speaker labels are unavailable here — transcribing as text only.")
         self.win.run_task(f"Transcribing {len(vids)} videos", self._batch_job, self._transcribed, vids,
-                          self.cmb_model.currentText(), self.cmb_device.currentText(), speakers,
-                          on_progress=self._progress)
+                          st["model"], st["device"], speakers, on_progress=self._progress)
 
     @staticmethod
     def _batch_job(vids, model, device, speakers, log=None, progress=None):
