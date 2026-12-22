@@ -66,7 +66,10 @@ class NewArchiveDialog(QDialog):
         self.path: str | None = None
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("e.g.  My Channel Archive")
-        if br.ROOT:
+        pref_parent = br.settings()["new_archive_parent"]          # Settings → Behaviour & Paths
+        if pref_parent and os.path.isdir(pref_parent):
+            default_loc = pref_parent
+        elif br.ROOT:
             default_loc = os.path.dirname(br.ROOT.rstrip("\\/"))
         else:
             default_loc = os.path.join(os.path.expanduser("~"), "Videos")
@@ -265,6 +268,7 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.BottomDockWidgetArea, dock)
         self.log_dock = dock
         self.resizeDocks([dock], [120], Qt.Vertical)
+        dock.setVisible(bool(br.settings()["show_task_log"]))     # Settings → Behaviour & Paths
 
         # ---- status bar
         sb = QStatusBar()
@@ -308,7 +312,7 @@ class MainWindow(QMainWindow):
         act_log.setText("Task log")
         m_view.addAction(act_log)
         m_settings = self.menuBar().addMenu("&Settings")
-        act_tr = QAction("Transcription settings…", self)
+        act_tr = QAction("Settings…", self)
         act_tr.setShortcut("Ctrl+,")
         act_tr.triggered.connect(self.open_settings)
         m_settings.addAction(act_tr)
@@ -322,13 +326,19 @@ class MainWindow(QMainWindow):
         self._show_workspace(False)
 
     def open_settings(self):
-        """Settings → Transcription settings: Whisper model, device, speaker-label mode."""
+        """Settings menu → tabbed dialog (transcription, downloads, editing defaults, cards, export, behaviour)."""
         from .settings_dialog import SettingsDialog
+        old_out = br.settings()["tl_out_name"]
         dlg = SettingsDialog(self)
         if dlg.exec():
-            st = br.tr_settings()
-            msg = ("Settings saved — Whisper " + st["model"] + " · " + st["device"] + " · " +
-                   ("speaker labels" if st["mode"] == "speakers" else "text only"))
+            s = br.settings()
+            self.log_dock.setVisible(bool(s["show_task_log"]))
+            if self.timeline.ed_out.text().strip() in ("", old_out):
+                self.timeline.ed_out.setText(s["tl_out_name"])      # adopt the new default
+            if self.timeline.items:
+                self.timeline._update_totals()                      # target runtime may have changed
+            msg = ("Settings saved — Whisper " + s["whisper_model"] + " · " + s["whisper_device"] + " · " +
+                   ("speaker labels" if s["transcribe_mode"] == "speakers" else "text only"))
             self.status_msg(msg)
             self.append_log(msg)
 

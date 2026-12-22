@@ -4,13 +4,9 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-                               QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import bridge as br
-from .page_search import TREATMENTS
 from .player import VideoPlayer
 
 
@@ -72,10 +68,6 @@ class LibraryPage(QWidget):
         btn_in.clicked.connect(lambda: self._set_playhead(self.sp_t0))
         btn_out = QPushButton("Set Out = playhead")
         btn_out.clicked.connect(lambda: self._set_playhead(self.sp_t1))
-        self.cmb_treat = QComboBox()
-        for label, _ in TREATMENTS:
-            self.cmb_treat.addItem(label)
-        self.chk_flip = QCheckBox("Rotate 180°")
         self.ed_rename = QLineEdit()
         self.ed_rename.setPlaceholderText("new name")
 
@@ -97,8 +89,9 @@ class LibraryPage(QWidget):
         form.setContentsMargins(0, 0, 0, 0)
         form.addRow("In (source t0):", self.sp_t0)
         form.addRow("Out (source t1):", self.sp_t1)
-        form.addRow("Treatment:", self.cmb_treat)
-        form.addRow("", self.chk_flip)
+        lbl_opts = QLabel("Treatment / rotate: Settings → Editing defaults")
+        lbl_opts.setStyleSheet("color:#777; font-size:8.5pt;")
+        form.addRow("", lbl_opts)
         r1 = QHBoxLayout()
         r1.addWidget(btn_in)
         r1.addWidget(btn_out)
@@ -191,9 +184,6 @@ class LibraryPage(QWidget):
         self.txt_meta.setPlainText(c["text"] or c["phrase"] or f"(card) {j.get('text', '')}")
         self.sp_t0.setValue(float(c.get("t0") or 0.0))
         self.sp_t1.setValue(float(c.get("t1") or c["dur"]))
-        idx = {"A": 0, "B": 1, "C": 2}.get(c["treatment"], 0)
-        self.cmb_treat.setCurrentIndex(idx)
-        self.chk_flip.setChecked(bool(c.get("flip")))
         self.ed_rename.setText(c["name"])
         if c["is_card"]:
             self.player.load(c["path"], start=0, autoplay=False)
@@ -226,9 +216,12 @@ class LibraryPage(QWidget):
         if t1 - t0 < 0.3:
             QMessageBox.warning(self, "Bad range", "Out must be at least 0.3 s after In.")
             return
-        treat = TREATMENTS[self.cmb_treat.currentIndex()][1]
+        st = br.settings()
+        # auto treatment keeps the clip's existing look; an explicit default overrides it
+        treat = None if st["edit_treat"] == "auto" else st["edit_treat"]
+        flip = st["edit_flip"] or bool(c.get("flip"))
         self.win.run_task(f"Re-cutting {c['name']}", br.recut, self._recut_done, c["name"], treat,
-                          t0, t1, self.chk_flip.isChecked())
+                          t0, t1, flip)
 
     def _recut_done(self, meta):
         self.win.refresh_library()
@@ -245,7 +238,7 @@ class LibraryPage(QWidget):
             QMessageBox.information(self, "No phrase", "This clip has no stored phrase (range cut).")
             return
         self.win.run_task(f"Verifying {c['name']}", br.verify_clip, self._verify_done, c["name"],
-                          phrase, self.win.cmb_device.currentText() if hasattr(self.win, "cmb_device") else "cuda")
+                          phrase, br.settings()["whisper_device"])
 
     def _verify_done(self, res):
         self.win.refresh_library()

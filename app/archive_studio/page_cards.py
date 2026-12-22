@@ -5,9 +5,7 @@ import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox,
-                               QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
 from . import bridge as br
 
@@ -34,15 +32,8 @@ class CardsPage(QWidget):
         self.txt_rows.setPlaceholderText("One row per line:   Age 12 | first time homeless\n"
                                          "Label is amber and right-aligned against the rail; sentence is white.")
         self.txt_rows.setFixedHeight(150)
-        self.sp_sec = QDoubleSpinBox()
-        self.sp_sec.setRange(0.5, 60.0)
-        self.sp_sec.setDecimals(1)
-        self.sp_sec.setValue(4.0)
-        self.sp_sec.setSuffix(" s")
         self.ed_name = QLineEdit()
         self.ed_name.setPlaceholderText("clip name, e.g. card_100_I or tl_I")
-        self.chk_add = QCheckBox("Add to timeline after rendering")
-        self.chk_add.setChecked(True)
 
         form = QFormLayout()
         form.addRow("Style:", self.cmb_style)
@@ -50,9 +41,7 @@ class CardsPage(QWidget):
         form.addRow("Title:", self.ed_title)
         form.addRow("Sub:", self.ed_sub)
         form.addRow("Rows:", self.txt_rows)
-        form.addRow("Duration:", self.sp_sec)
         form.addRow("Name:", self.ed_name)
-        form.addRow("", self.chk_add)
 
         btn_prev = QPushButton("Preview still")
         btn_prev.clicked.connect(self._preview)
@@ -89,7 +78,9 @@ class CardsPage(QWidget):
 
         lay = QVBoxLayout(self)
         lay.addLayout(split, 1)
-        self._style_changed(0)
+        # default style comes from Settings → Title Cards (still switchable per card here)
+        self.cmb_style.setCurrentIndex(br.settings()["card_style"])
+        self._style_changed(self.cmb_style.currentIndex())
 
     def _style_changed(self, idx: int):
         is_tile = idx == 2
@@ -97,10 +88,6 @@ class CardsPage(QWidget):
         self.ed_title.setEnabled(not is_tile)
         self.ed_sub.setEnabled(not is_tile)
         self.ed_kicker.setEnabled(not is_tile)
-        if is_tile:
-            self.sp_sec.setValue(4.4)
-        elif idx == 1:
-            self.sp_sec.setValue(4.0)
 
     def _suggest(self):
         if self._name_touched or not self.ed_name.text().strip():
@@ -118,7 +105,8 @@ class CardsPage(QWidget):
         sub = self.ed_sub.text().strip()
         kicker = self.ed_kicker.text().strip()
         rows = [r.strip() for r in self.txt_rows.toPlainText().splitlines() if r.strip()] if idx == 2 else None
-        return kicker, title, sub, self.sp_sec.value(), rows, self._style_key()
+        sec = br.settings()["card_seconds"]                   # Settings → Title Cards
+        return kicker, title, sub, sec, rows, self._style_key()
 
     def _preview(self):
         kicker, title, sub, sec, rows, style = self._params()
@@ -154,7 +142,7 @@ class CardsPage(QWidget):
             return
         name = br.slug(self.ed_name.text().strip(), 60) or ("card_" + br.slug(title or "card", 36))
         self.ed_name.setText(name)
-        if os.path.exists(br.clip_path(name)):
+        if os.path.exists(br.clip_path(name)) and br.settings()["confirm_overwrite"]:
             if QMessageBox.question(self, "Overwrite?", f"{name}.mp4 exists. Overwrite?") != QMessageBox.Yes:
                 return
         self.win.run_task(f"Rendering card {name}", br.make_card, self._rendered, title, name, sub,
@@ -166,6 +154,6 @@ class CardsPage(QWidget):
         self.win.log(f"Card ready: {meta['clip']} ({meta['dur']}s)")
         if meta.get("png") and os.path.exists(meta["png"]):
             self._show_pixmap(meta["png"])
-        if self.chk_add.isChecked():
+        if br.settings()["edit_add_timeline"]:
             self.win.timeline.add_clip_by_name(name)
         self.win.status_msg(f"✓ card {name} rendered ({meta['dur']}s)")

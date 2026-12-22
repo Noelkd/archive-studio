@@ -192,14 +192,17 @@ def _extract(mp4: str, wav: str, t0: float | None = None, t1: float | None = Non
     return wav
 
 
-def _transcribe_wav(wav: str, offset: float, model_name: str, device: str) -> list[dict]:
+def _transcribe_wav(wav: str, offset: float, model_name: str, device: str,
+                    language: str = "en", prompt: str | None = None) -> list[dict]:
     import numpy as np
     import soundfile as sf
     a, sr = sf.read(wav, dtype="float32", always_2d=True)
     m = np.ascontiguousarray(a.mean(axis=1), dtype=np.float32)
-    segs, _ = get_model(model_name, device).transcribe(
-        m, word_timestamps=True, language="en", condition_on_previous_text=False,
-        no_repeat_ngram_size=3, compression_ratio_threshold=2.2)
+    kw = dict(word_timestamps=True, language=(language or None), condition_on_previous_text=False,
+              no_repeat_ngram_size=3, compression_ratio_threshold=2.2)
+    if prompt:
+        kw["initial_prompt"] = prompt
+    segs, _ = get_model(model_name, device).transcribe(m, **kw)
     out = []
     for s in segs:
         for w in s.words:

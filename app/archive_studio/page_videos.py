@@ -11,14 +11,9 @@ import os
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
-                               QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget,
-                               QTableWidgetItem, QTableWidgetSelectionRange, QTextEdit,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QTextEdit, QVBoxLayout, QWidget)
 
 from . import bridge as br
-from .page_search import TREATMENTS
 from .player import VideoPlayer
 
 
@@ -139,19 +134,16 @@ class VideosPage(QWidget):
 
         self.ed_name = QLineEdit()
         self.ed_name.setPlaceholderText("clip name")
-        self.cmb_treat = QComboBox()
-        for label, _ in TREATMENTS:
-            self.cmb_treat.addItem(label)
-        self.chk_flip = QCheckBox("Rotate 180°")
         self.btn_cut = QPushButton("Cut range → clip")
         self.btn_cut.setObjectName("primary")
         self.btn_cut.clicked.connect(self._cut)
         cut_row2 = QHBoxLayout()
         cut_row2.addWidget(QLabel("Clip name:"))
         cut_row2.addWidget(self.ed_name, 1)
-        cut_row2.addWidget(self.cmb_treat, 1)
-        cut_row2.addWidget(self.chk_flip)
         cut_row2.addWidget(self.btn_cut)
+        lbl_cut_opts = QLabel("Treatment / rotate: Settings")
+        lbl_cut_opts.setStyleSheet("color:#777; font-size:8.5pt;")
+        cut_row2.addWidget(lbl_cut_opts)
 
         top_right = QWidget()
         trv = QVBoxLayout(top_right)
@@ -203,7 +195,7 @@ class VideosPage(QWidget):
         tr_row.addWidget(self.btn_missing)
         tr_row.addWidget(self.btn_names)
         tr_row.addStretch()
-        lbl_opts = QLabel("Options: Settings → Transcription settings…")
+        lbl_opts = QLabel("Options: Settings → Transcription")
         lbl_opts.setStyleSheet("color:#777; font-size:8.5pt;")
         self.lbl_tr_opts = lbl_opts
         tr_row.addWidget(lbl_opts)
@@ -315,7 +307,6 @@ class VideosPage(QWidget):
             self.ed_name.setText(f"{self.win.next_clip_order():03d}_{br.slug(v['title'], 36)}")
             self.sp_t0.setValue(0.0)
             self.sp_t1.setValue(min(10.0, float(pr.get("dur") or 10.0)))
-            self.cmb_treat.setCurrentIndex(1 if (pr.get("h") or 0) > (pr.get("w") or 0) else 0)
         self._show_transcript(v)
 
     def _show_transcript(self, v: dict):
@@ -436,12 +427,13 @@ class VideosPage(QWidget):
             QMessageBox.warning(self, "Bad range", "Out must be at least 0.3 s after In.")
             return
         name = self.ed_name.text().strip() or f"{self.win.next_clip_order():03d}_{br.slug(v['title'], 36)}"
-        if os.path.exists(br.clip_path(name)):
+        st = br.settings()
+        if os.path.exists(br.clip_path(name)) and st["confirm_overwrite"]:
             if QMessageBox.question(self, "Overwrite?", f"{name}.mp4 exists. Overwrite?") != QMessageBox.Yes:
                 return
-        treat = TREATMENTS[self.cmb_treat.currentIndex()][1]
+        treat = br.resolve_treatment(None, v.get("probe"))      # Settings → Editing defaults
         self.win.run_task(f"Cutting range from {v['title'][:40]}", br.cut_range_clip, self._cut_done,
-                          v, t0, t1, name, treat, self.chk_flip.isChecked())
+                          v, t0, t1, name, treat, st["edit_flip"])
 
     def _cut_done(self, meta):
         self.win.refresh_library()
@@ -461,7 +453,7 @@ class VideosPage(QWidget):
             speakers = False
             self.win.log("Speaker labels are unavailable here — transcribing as text only.")
         have = [v for v in vids if v.get("has_transcript")]
-        if speakers and have:
+        if speakers and have and st["confirm_retranscribe"]:
             if QMessageBox.question(self, "Re-run with speaker labels?",
                                     f"{len(have)} of {len(vids)} selected video(s) already have a transcript.\n"
                                     "They will be re-labelled with speakers (original kept once as <name>.orig.txt).\n\n"
@@ -478,10 +470,11 @@ class VideosPage(QWidget):
         if not vids:
             QMessageBox.information(self, "Nothing missing", "Every video shown already has a transcript.")
             return
-        if QMessageBox.question(self, "Transcribe all missing",
-                                f"Transcribe {len(vids)} video(s) that have no transcript yet?") != QMessageBox.Yes:
-            return
         st = br.tr_settings()
+        if br.settings()["confirm_retranscribe"]:
+            if QMessageBox.question(self, "Transcribe all missing",
+                                    f"Transcribe {len(vids)} video(s) that have no transcript yet?") != QMessageBox.Yes:
+                return
         speakers = st["mode"] == "speakers"
         if speakers and not br.diarization_status()[0]:
             speakers = False

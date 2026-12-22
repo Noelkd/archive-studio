@@ -1,10 +1,16 @@
-"""settings_dialog.py - application settings. Transcription options live here (Settings menu),
-not on the working pages: Whisper model, device and whether transcripts get speaker labels."""
+"""settings_dialog.py - the Settings menu: every user preference in one tabbed dialog.
+
+Tabs: Transcription · Import & Download · Editing defaults · Title Cards · Timeline & Export ·
+Behaviour & Paths. Pages keep only their action buttons/fields and read these values.
+"""
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel,
-                               QVBoxLayout)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+                               QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+                               QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from . import bridge as br
 
@@ -15,75 +21,364 @@ MODEL_HINTS = {
     "large-v2": "previous large model",
     "base.en": "fastest, English only, lower accuracy",
 }
+LANG_LABEL = {"": "Auto-detect", "en": "English"}
+QUALITY_LABELS = {"1080": "Best up to 1080p (mp4)", "720": "Best up to 720p (mp4)",
+                  "480": "Best up to 480p (mp4)", "best": "Best available (any size)"}
+
+
+def _hint(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setWordWrap(True)
+    lbl.setStyleSheet("color:#888; font-size:8.5pt;")
+    return lbl
 
 
 class SettingsDialog(QDialog):
-    """Transcription settings: Whisper model, device and speaker-label mode."""
+    """Tabbed settings dialog; OK saves every tab to config.json."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Settings — Transcription")
-        self.setMinimumWidth(460)
-        st = br.tr_settings()
-        diar_ok, diar_msg = br.diarization_status()
+        self.setWindowTitle("Settings")
+        self.setMinimumSize(780, 560)
+        self.st = br.settings()
+        self.diar_ok, self.diar_msg = br.diarization_status()
 
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("<b>Transcription settings</b>"))
-        intro = QLabel()
-        intro.setTextFormat(Qt.PlainText)
-        intro.setText("Used by “Transcribe selected” / “Transcribe all missing” on Videos & "
-                      "Transcripts and by “Locate (ASR)” on Search & Cut.")
-        intro.setWordWrap(True)
-        intro.setStyleSheet("color:#999;")
-        lay.addWidget(intro)
-
-        form = QFormLayout()
-        self.cmb_model = QComboBox()
-        for m_ in br.TR_MODELS:
-            self.cmb_model.addItem(m_, m_)
-            self.cmb_model.setItemData(self.cmb_model.count() - 1, MODEL_HINTS.get(m_, ""),
-                                       Qt.ToolTipRole)
-        self.cmb_model.setCurrentIndex(max(0, br.TR_MODELS.index(st["model"])))
-        form.addRow("Whisper model:", self.cmb_model)
-
-        self.cmb_device = QComboBox()
-        self.cmb_device.addItems(br.TR_DEVICES)
-        self.cmb_device.setCurrentText(st["device"])
-        self.cmb_device.setToolTip("cuda = NVIDIA GPU (much faster); cpu = works everywhere, slower")
-        form.addRow("Device:", self.cmb_device)
-
-        self.cmb_mode = QComboBox()
-        for label, _key in br.TR_MODES:
-            self.cmb_mode.addItem(label)
-        self.cmb_mode.setCurrentIndex(1 if st["mode"] == "speakers" else 0)
-        self.cmb_mode.setEnabled(diar_ok)
-        self.cmb_mode.setToolTip(
-            ("Speaker labels use pyannote (" + diar_msg + ") — applied on top of the Whisper words")
-            if diar_ok else "Speaker labels need pyannote.audio + torch in the venv: " + diar_msg)
-        form.addRow("Transcripts:", self.cmb_mode)
-        lay.addLayout(form)
-
-        if not diar_ok:
-            note = QLabel("Speaker labels are unavailable here (" + diar_msg + "). Install the "
-                          "diarization requirements to enable them.")
-            note.setWordWrap(True)
-            note.setStyleSheet("color:#c90;")
-            lay.addWidget(note)
-
-        self.lbl_hint = QLabel(MODEL_HINTS.get(st["model"], ""))
-        self.lbl_hint.setWordWrap(True)
-        self.lbl_hint.setStyleSheet("color:#999;")
-        lay.addWidget(self.lbl_hint)
-        self.cmb_model.currentTextChanged.connect(
-            lambda m_: self.lbl_hint.setText(MODEL_HINTS.get(m_, "")))
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs, 1)
+        self.tabs.addTab(self._tab_transcription(), "Transcription")
+        self.tabs.addTab(self._tab_download(), "Import && Download")
+        self.tabs.addTab(self._tab_editing(), "Editing defaults")
+        self.tabs.addTab(self._tab_cards(), "Title Cards")
+        self.tabs.addTab(self._tab_timeline(), "Timeline && Export")
+        self.tabs.addTab(self._tab_behaviour(), "Behaviour && Paths")
 
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self._save)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
+    # ================================================================ tabs
+    def _tab_transcription(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        st = self.st
+
+        self.cmb_model = QComboBox()
+        for m_ in br.TR_MODELS:
+            self.cmb_model.addItem(m_, m_)
+            self.cmb_model.setItemData(self.cmb_model.count() - 1, MODEL_HINTS.get(m_, ""), Qt.ToolTipRole)
+        self.cmb_model.setCurrentIndex(max(0, br.TR_MODELS.index(st["whisper_model"])))
+        form.addRow("Whisper model:", self.cmb_model)
+        self.lbl_model_hint = _hint(MODEL_HINTS.get(st["whisper_model"], ""))
+        form.addRow("", self.lbl_model_hint)
+        self.cmb_model.currentTextChanged.connect(
+            lambda m_: self.lbl_model_hint.setText(MODEL_HINTS.get(m_, "")))
+
+        self.cmb_device = QComboBox()
+        self.cmb_device.addItems(br.TR_DEVICES)
+        self.cmb_device.setCurrentText(st["whisper_device"])
+        self.cmb_device.setToolTip("cuda = NVIDIA GPU (much faster); cpu = works everywhere, slower")
+        form.addRow("Device:", self.cmb_device)
+
+        self.cmb_lang = QComboBox()
+        for code in br.WHISPER_LANGS:
+            self.cmb_lang.addItem(LANG_LABEL.get(code, code), code)
+        self.cmb_lang.setCurrentIndex(max(0, br.WHISPER_LANGS.index(st["whisper_lang"])))
+        self.cmb_lang.setToolTip("Spoken language of your videos. Auto-detect works but is slower per file.")
+        form.addRow("Language:", self.cmb_lang)
+
+        self.ed_prompt = QLineEdit(st["whisper_prompt"])
+        self.ed_prompt.setPlaceholderText("optional: names / jargon to help Whisper (initial prompt)")
+        form.addRow("Prompt:", self.ed_prompt)
+
+        self.cmb_mode = QComboBox()
+        for label, _key in br.TR_MODES:
+            self.cmb_mode.addItem(label)
+        self.cmb_mode.setCurrentIndex(1 if st["transcribe_mode"] == "speakers" else 0)
+        self.cmb_mode.setEnabled(self.diar_ok)
+        self.cmb_mode.setToolTip(
+            ("Speaker labels use pyannote (" + self.diar_msg + ") — applied on top of the Whisper words")
+            if self.diar_ok else "Speaker labels need pyannote.audio + torch in the venv: " + self.diar_msg)
+        form.addRow("Transcripts:", self.cmb_mode)
+
+        self.cmb_diar_dev = QComboBox()
+        self.cmb_diar_dev.addItems(br.DIAR_DEVICES)
+        self.cmb_diar_dev.setCurrentText(st["diar_device"])
+        self.cmb_diar_dev.setToolTip("auto = GPU when available. Speaker labels are slower than Whisper.")
+        form.addRow("Speaker-labels device:", self.cmb_diar_dev)
+        v.addLayout(form)
+
+        if not self.diar_ok:
+            note = QLabel("Speaker labels are unavailable here (" + self.diar_msg + "). Install the "
+                          "diarization requirements to enable them.")
+            note.setWordWrap(True)
+            note.setStyleSheet("color:#c90;")
+            v.addWidget(note)
+
+        # Hugging Face (needed for speaker labels)
+        self.lbl_hf = QLabel("")
+        self.lbl_hf.setWordWrap(True)
+        self.lbl_hf.setStyleSheet("color:#999;")
+        btn_hf = QPushButton("Check Hugging Face sign-in")
+        btn_hf.clicked.connect(self._check_hf)
+        hf_row = QHBoxLayout()
+        hf_row.addWidget(self.lbl_hf, 1)
+        hf_row.addWidget(btn_hf)
+        v.addLayout(hf_row)
+        v.addWidget(_hint("Speaker labels need a one-time Hugging Face token: accept the terms on "
+                          "pyannote/speaker-diarization-community-1, pyannote/segmentation-3.0 and "
+                          "pyannote/embedding, create a read token, then run "
+                          "venv\\Scripts\\hf.exe auth login (Windows) or venv/bin/hf auth login (Linux)."))
+        v.addStretch()
+        self._check_hf(silent=True)
+        return w
+
+    def _check_hf(self, silent: bool = False):
+        try:
+            from huggingface_hub import HfApi
+            who = HfApi().whoami().get("name") or ""
+            self.lbl_hf.setText(f"[ok] Hugging Face token stored — account: {who}" if who
+                                else "[warn] Hugging Face token stored, but no account name returned")
+            self.lbl_hf.setStyleSheet("color:#7c7;" if who else "color:#c90;")
+        except Exception as e:  # noqa: BLE001
+            self.lbl_hf.setText("Not signed in to Hugging Face — speaker labels stay disabled until you "
+                                "run the hf auth login step. (" + type(e).__name__ + ")")
+            self.lbl_hf.setStyleSheet("color:#c90;")
+
+    def _tab_download(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        st = self.st
+
+        self.cmb_quality = QComboBox()
+        for q in br.DL_QUALITIES:
+            self.cmb_quality.addItem(QUALITY_LABELS.get(q, q), q)
+        self.cmb_quality.setCurrentIndex(max(0, br.DL_QUALITIES.index(st["dl_quality"])))
+        form.addRow("Quality:", self.cmb_quality)
+
+        self.sp_max = QSpinBox()
+        self.sp_max.setRange(0, 100000)
+        self.sp_max.setValue(st["dl_max"])
+        self.sp_max.setSpecialValueText("all")
+        self.sp_max.setSuffix(" items")
+        self.sp_max.setToolTip("0 = download the whole playlist/channel")
+        form.addRow("Limit per playlist/channel:", self.sp_max)
+
+        self.chk_playlist = QCheckBox("Whole playlist / channel when a playlist URL is pasted")
+        self.chk_playlist.setChecked(st["dl_playlist"])
+        form.addRow("", self.chk_playlist)
+
+        self.chk_subs = QCheckBox("Download subtitles (incl. auto-generated) → Transcripts/<title>.txt")
+        self.chk_subs.setChecked(st["dl_subs"])
+        form.addRow("", self.chk_subs)
+
+        self.chk_autotr = QCheckBox("Transcribe downloaded videos that have no subtitles (Whisper)")
+        self.chk_autotr.setChecked(st["auto_transcribe"])
+        form.addRow("", self.chk_autotr)
+        v.addLayout(form)
+        v.addWidget(_hint("Whisper model, device and speaker labels come from the Transcription tab. "
+                          "The Import & Download page keeps just the URL box and the buttons."))
+        v.addStretch()
+        return w
+
+    def _tab_editing(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        st = self.st
+
+        self.cmb_treat = QComboBox()
+        for label, key in br.TREAT_CHOICES:
+            self.cmb_treat.addItem(label, key)
+        self.cmb_treat.setCurrentIndex(max(0, [k for _, k in br.TREAT_CHOICES].index(st["edit_treat"])))
+        self.cmb_treat.setToolTip("Used for range cuts and phrase cuts. Auto picks blur-fill for portrait sources.")
+        form.addRow("Default treatment:", self.cmb_treat)
+
+        self.chk_flip = QCheckBox("Upside-down source videos (rotate 180°)")
+        self.chk_flip.setChecked(st["edit_flip"])
+        form.addRow("", self.chk_flip)
+
+        self.chk_add_tl = QCheckBox("Add new cuts and cards to the timeline automatically")
+        self.chk_add_tl.setChecked(st["edit_add_timeline"])
+        form.addRow("", self.chk_add_tl)
+
+        self.chk_verify = QCheckBox("Verify clips after a phrase cut (re-transcribe the clip; slower)")
+        self.chk_verify.setChecked(st["verify_clips"])
+        form.addRow("", self.chk_verify)
+        v.addLayout(form)
+        v.addWidget(_hint("Range cuts (Videos & Transcripts, Clip Library re-cut) and phrase cuts "
+                          "(Search & Cut) read these defaults; there are no treatment/flip options on the pages."))
+        v.addStretch()
+        return w
+
+    def _tab_cards(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        st = self.st
+
+        self.cmb_card_style = QComboBox()
+        self.cmb_card_style.addItems(br.CARD_STYLES)
+        self.cmb_card_style.setCurrentIndex(st["card_style"])
+        self.cmb_card_style.setToolTip("Style preselected on the Title Cards page")
+        form.addRow("Default card style:", self.cmb_card_style)
+
+        self.sp_card_sec = QDoubleSpinBox()
+        self.sp_card_sec.setRange(0.5, 60.0)
+        self.sp_card_sec.setDecimals(1)
+        self.sp_card_sec.setSingleStep(0.5)
+        self.sp_card_sec.setSuffix(" s")
+        self.sp_card_sec.setValue(st["card_seconds"])
+        self.sp_card_sec.setToolTip("On-screen time for rendered title cards / quote beats / tiles")
+        form.addRow("Card duration:", self.sp_card_sec)
+        v.addLayout(form)
+        v.addWidget(_hint("Card text still lives on the Title Cards page; the style preselected there "
+                          "and the duration come from here."))
+        v.addStretch()
+        return w
+
+    def _tab_timeline(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        form = QFormLayout()
+        st = self.st
+
+        self.chk_norm = QCheckBox("Master pass: normalize loudness (video copied)")
+        self.chk_norm.setChecked(st["tl_norm"])
+        form.addRow("", self.chk_norm)
+
+        self.sp_lufs = QDoubleSpinBox()
+        self.sp_lufs.setRange(-30, -5)
+        self.sp_lufs.setValue(st["tl_lufs"])
+        self.sp_lufs.setSuffix(" LUFS")
+        self.sp_lufs.setSingleStep(0.5)
+        form.addRow("Target loudness:", self.sp_lufs)
+
+        self.chk_srt = QCheckBox("Write SRT from clip caption cues → build/<name>.srt")
+        self.chk_srt.setChecked(st["tl_srt"])
+        form.addRow("", self.chk_srt)
+
+        self.chk_reenc = QCheckBox("Re-encode on concat (frame-accurate, slower; default is stream-copy)")
+        self.chk_reenc.setChecked(st["tl_reenc"])
+        form.addRow("", self.chk_reenc)
+
+        self.sp_target = QDoubleSpinBox()
+        self.sp_target.setRange(0.5, 600.0)
+        self.sp_target.setDecimals(1)
+        self.sp_target.setSuffix(" min")
+        self.sp_target.setValue(st["tl_target_min"])
+        self.sp_target.setToolTip("Shown in the timeline totals as the target runtime")
+        form.addRow("Target runtime:", self.sp_target)
+
+        self.ed_out_name = QLineEdit(st["tl_out_name"])
+        self.ed_out_name.setPlaceholderText("studio_cut")
+        form.addRow("Default output name:", self.ed_out_name)
+        v.addLayout(form)
+        v.addWidget(_hint("The Timeline & Export page keeps only the output name, Assemble and Open output."))
+        v.addStretch()
+        return w
+
+    def _tab_behaviour(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        st = self.st
+        self.chk_reopen = QCheckBox("Reopen the last archive when the app starts")
+        self.chk_reopen.setChecked(st["reopen_last"])
+        self.chk_confirm_ow = QCheckBox("Ask before overwriting an existing clip / export")
+        self.chk_confirm_ow.setChecked(st["confirm_overwrite"])
+        self.chk_confirm_retr = QCheckBox("Ask before re-transcribing / batch-transcribing")
+        self.chk_confirm_retr.setChecked(st["confirm_retranscribe"])
+        self.chk_show_log = QCheckBox("Show the task log dock when the app starts")
+        self.chk_show_log.setChecked(st["show_task_log"])
+        self.chk_keep_vtt = QCheckBox("Keep .vtt subtitle files after converting them to transcripts")
+        self.chk_keep_vtt.setChecked(st["keep_vtt"])
+        for c in (self.chk_reopen, self.chk_confirm_ow, self.chk_confirm_retr, self.chk_show_log,
+                  self.chk_keep_vtt):
+            v.addWidget(c)
+
+        form = QFormLayout()
+        self.ed_new_parent = QLineEdit(st["new_archive_parent"])
+        self.ed_new_parent.setPlaceholderText("empty = last archive's parent folder (or Videos)")
+        btn_p = QPushButton("Browse…")
+        btn_p.clicked.connect(self._browse_new_parent)
+        row = QHBoxLayout()
+        row.addWidget(self.ed_new_parent, 1)
+        row.addWidget(btn_p)
+        form.addRow("New archive location:", row)
+
+        self.ed_ffmpeg = QLineEdit(load_config_ffmpeg())
+        self.ed_ffmpeg.setPlaceholderText("empty = bundled ffmpeg/ or PATH")
+        btn_f = QPushButton("Browse…")
+        btn_f.clicked.connect(self._browse_ffmpeg)
+        row2 = QHBoxLayout()
+        row2.addWidget(self.ed_ffmpeg, 1)
+        row2.addWidget(btn_f)
+        form.addRow("ffmpeg executable:", row2)
+        v.addLayout(form)
+        v.addWidget(_hint("ffmpeg: point at a specific ffmpeg binary; ffprobe is looked up next to it. "
+                          "Leave empty to use the bundled ffmpeg folder, then PATH."))
+        v.addStretch()
+        return w
+
+    def _browse_new_parent(self):
+        d = QFileDialog.getExistingDirectory(self, "Default location for new archives",
+                                             self.ed_new_parent.text().strip() or os.path.expanduser("~"))
+        if d:
+            self.ed_new_parent.setText(d)
+
+    def _browse_ffmpeg(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Choose ffmpeg executable",
+                                           self.ed_ffmpeg.text().strip() or os.path.expanduser("~"),
+                                           "ffmpeg (ffmpeg ffmpeg.exe);;All files (*)")
+        if p:
+            self.ed_ffmpeg.setText(p)
+
+    # ================================================================ save
     def _save(self):
-        br.save_tr_settings(model=self.cmb_model.currentText(),
-                            device=self.cmb_device.currentText(),
-                            mode="speakers" if self.cmb_mode.currentIndex() == 1 else "text")
+        br.save_settings({
+            "whisper_model": self.cmb_model.currentText(),
+            "whisper_device": self.cmb_device.currentText(),
+            "whisper_lang": self.cmb_lang.currentData() or "",
+            "whisper_prompt": self.ed_prompt.text().strip(),
+            "transcribe_mode": "speakers" if self.cmb_mode.currentIndex() == 1 else "text",
+            "diar_device": self.cmb_diar_dev.currentText(),
+            "dl_quality": self.cmb_quality.currentData() or "1080",
+            "dl_max": int(self.sp_max.value()),
+            "dl_playlist": self.chk_playlist.isChecked(),
+            "dl_subs": self.chk_subs.isChecked(),
+            "auto_transcribe": self.chk_autotr.isChecked(),
+            "edit_treat": self.cmb_treat.currentData() or "auto",
+            "edit_flip": self.chk_flip.isChecked(),
+            "edit_add_timeline": self.chk_add_tl.isChecked(),
+            "verify_clips": self.chk_verify.isChecked(),
+            "card_style": int(self.cmb_card_style.currentIndex()),
+            "card_seconds": float(self.sp_card_sec.value()),
+            "tl_norm": self.chk_norm.isChecked(),
+            "tl_lufs": float(self.sp_lufs.value()),
+            "tl_srt": self.chk_srt.isChecked(),
+            "tl_reenc": self.chk_reenc.isChecked(),
+            "tl_target_min": float(self.sp_target.value()),
+            "tl_out_name": self.ed_out_name.text().strip() or "studio_cut",
+            "reopen_last": self.chk_reopen.isChecked(),
+            "confirm_overwrite": self.chk_confirm_ow.isChecked(),
+            "confirm_retranscribe": self.chk_confirm_retr.isChecked(),
+            "show_task_log": self.chk_show_log.isChecked(),
+            "keep_vtt": self.chk_keep_vtt.isChecked(),
+            "new_archive_parent": self.ed_new_parent.text().strip(),
+        })
+        # ffmpeg override lives outside SETTINGS_DEFAULTS typing (plain config key)
+        ff = self.ed_ffmpeg.text().strip()
+        cfg = br.load_config()
+        if ff:
+            cfg["ffmpeg"] = ff
+        else:
+            cfg.pop("ffmpeg", None)
+        br.save_config(cfg)
         self.accept()
+
+
+def load_config_ffmpeg() -> str:
+    return str(br.load_config().get("ffmpeg") or "")

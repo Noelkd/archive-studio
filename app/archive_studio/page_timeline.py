@@ -5,20 +5,17 @@ import os
 import time
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDoubleSpinBox, QFileDialog,
-                               QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QMessageBox, QPushButton, QSplitter, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSplitter, QVBoxLayout, QWidget)
 
 from . import bridge as br
 from .player import VideoPlayer
 
 
-def _export_job(names, out_name, normalize, write_srt, lufs, items, log=None):
+def _export_job(names, out_name, normalize, write_srt, lufs, items, reencode=False, log=None):
     log = log or (lambda s: None)
     log(f"Assembling {len(names)} items → {out_name}.mp4 …")
     tmp_name = out_name if not normalize else out_name + "_premaster"
-    res = br.assemble(names, tmp_name, reencode=False, log=log)
+    res = br.assemble(names, tmp_name, reencode=reencode, log=log)
     log(f"Assembled {res['clips']} items, {res['dur_str']} ({res['probe']['w']}×{res['probe']['h']}, "
         f"{res['probe']['fps']} fps)")
     out = res["out"]
@@ -117,18 +114,8 @@ class TimelinePage(QWidget):
         self.lbl_sel.setStyleSheet("color:#bbb;")
 
         box = QGroupBox("Export")
-        self.ed_out = QLineEdit("studio_cut")
+        self.ed_out = QLineEdit(br.settings()["tl_out_name"] or "studio_cut")
         self.ed_out.setMinimumWidth(150)
-        self.chk_norm = QCheckBox("Master pass: normalize to −14 LUFS / −1.5 dBTP (video copied)")
-        self.chk_norm.setChecked(True)
-        self.sp_lufs = QDoubleSpinBox()
-        self.sp_lufs.setRange(-30, -5)
-        self.sp_lufs.setValue(-14.0)
-        self.sp_lufs.setSuffix(" LUFS")
-        self.sp_lufs.setSingleStep(0.5)
-        self.chk_srt = QCheckBox("Write SRT from clip caption cues → build/<name>.srt")
-        self.chk_srt.setChecked(True)
-        self.chk_reenc = QCheckBox("Re-encode on concat (frame-accurate, slower; default is stream-copy)")
         btn_assemble = QPushButton("Assemble")
         btn_assemble.setToolTip("Concat the timeline to build/<name>.mp4 (applies master pass if ticked)")
         btn_assemble.clicked.connect(self._assemble)
@@ -144,12 +131,12 @@ class TimelinePage(QWidget):
         r0 = QHBoxLayout()
         r0.addWidget(QLabel("Output name:"))
         r0.addWidget(self.ed_out, 1)
-        r0.addWidget(QLabel("Loudness:"))
-        r0.addWidget(self.sp_lufs)
         bl.addLayout(r0)
-        bl.addWidget(self.chk_norm)
-        bl.addWidget(self.chk_srt)
-        bl.addWidget(self.chk_reenc)
+        lbl_opts = QLabel("Loudness / SRT / re-encode: Settings → Timeline & Export")
+        lbl_opts.setStyleSheet("color:#777; font-size:8.5pt;")
+        lbl_opts.setWordWrap(True)
+        self.lbl_export_opts = lbl_opts
+        bl.addWidget(lbl_opts)
         br2 = QHBoxLayout()
         br2.addWidget(btn_assemble)
         br2.addWidget(btn_preview_cut)
@@ -260,11 +247,12 @@ class TimelinePage(QWidget):
         total = br.timeline_total(self.items)
         speech = sum(i["dur"] for i in self.items if not i.get("is_card"))
         cards = total - speech
-        delta = total - 1200.0
+        target = max(1.0, br.settings()["tl_target_min"]) * 60.0      # Settings → Timeline & Export
+        delta = total - target
         sign = "+" if delta >= 0 else "−"
         self.lbl_totals.setText(
             f"Total {br.fmt_time(total)}  ·  {len(self.items)} items  ·  speech {br.fmt_time(speech)}  ·  "
-            f"cards {br.fmt_time(cards)}  ·  vs 20:00 target: {sign}{br.fmt_time(abs(delta))}")
+            f"cards {br.fmt_time(cards)}  ·  vs {br.fmt_time(target)} target: {sign}{br.fmt_time(abs(delta))}")
         acts: dict[str, float] = {}
         for i in self.items:
             a = i.get("act") or "—"
@@ -399,7 +387,8 @@ class TimelinePage(QWidget):
         out_name = br.slug(self.ed_out.text().strip() or "studio_cut", 60)
         self.ed_out.setText(out_name)
         out_path = os.path.join(br.BUILD, out_name + ".mp4")
-        if os.path.exists(out_path):
+        st = br.settings()
+        if os.path.exists(out_path) and st["confirm_overwrite"]:
             if QMessageBox.question(self, "Overwrite?", f"{out_name}.mp4 already exists in build\\. Overwrite?") != QMessageBox.Yes:
                 return
         missing = [i["name"] for i in self.items if not os.path.exists(i["path"])]
@@ -408,15 +397,9 @@ class TimelinePage(QWidget):
             return
         names = [i["name"] for i in self.items]
         items = [dict(i) for i in self.items]
-        norm = self.chk_norm.isChecked()
-        srt = self.chk_srt.isChecked()
-        lufs = self.sp_lufs.value()
-        if self.chk_reenc.isChecked():
-            QMessageBox.information(self, "Note", "Re-encode concat is applied in the assemble step only for short lists; "
-                                                  "stream-copy is used here to keep the cut fast and lossless.")
         self.last_out = out_path
         self.win.run_task(f"Exporting {out_name}.mp4", _export_job, self._assembled, names, out_name,
-                          norm, srt, lufs, items)
+                          st["tl_norm"], st["tl_srt"], st["tl_lufs"], items, st["tl_reenc"])
 
     def _assembled(self, res):
         self.last_out = res["out"]

@@ -105,9 +105,10 @@ def main() -> int:
     app.setWindowIcon(make_icon())
     win = MainWindow()
     win.show()
-    last = br.last_target()
-    if last:
-        win.open_target(last["root"], last.get("single"))
+    if br.settings()["reopen_last"]:                 # Settings → Behaviour & Paths
+        last = br.last_target()
+        if last:
+            win.open_target(last["root"], last.get("single"))
     return app.exec()
 
 

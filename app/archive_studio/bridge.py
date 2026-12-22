@@ -116,24 +116,118 @@ TR_DEVICES = ["cuda", "cpu"]
 TR_MODES = [("Text only", "text"), ("Text + speaker labels", "speakers")]
 
 
+DIAR_DEVICES = ["auto", "cuda", "cpu"]
+DL_QUALITIES = ["1080", "720", "480", "best"]
+TREAT_CHOICES = [("Auto (pick by orientation)", "auto"),
+                 ("A — full frame", "A"), ("B — blur-fill", "B"), ("C — audio over card", "C")]
+WHISPER_LANGS = ["", "en", "es", "fr", "de", "it", "pt", "nl", "ru", "uk", "pl", "tr", "ar", "hi", "zh", "ja", "ko"]
+CARD_STYLES = ["Title card", "Quote beat", "What follows tile"]
+
+# every user preference lives here; Settings dialog edits these, stored in config.json
+SETTINGS_DEFAULTS = {
+    # transcription
+    "whisper_model": "medium", "whisper_device": "cuda", "transcribe_mode": "speakers",
+    "whisper_lang": "", "whisper_prompt": "", "diar_device": "auto",
+    # import & download
+    "dl_quality": "1080", "dl_max": 0, "dl_playlist": True, "dl_subs": True, "auto_transcribe": False,
+    # editing defaults
+    "edit_treat": "auto", "edit_flip": False, "edit_add_timeline": True, "verify_clips": True,
+    # title cards
+    "card_style": 0, "card_seconds": 4.0,
+    # timeline & export
+    "tl_norm": True, "tl_lufs": -14.0, "tl_srt": True, "tl_reenc": False,
+    "tl_target_min": 20.0, "tl_out_name": "studio_cut",
+    # behaviour & paths
+    "keep_vtt": False, "reopen_last": True, "confirm_overwrite": True,
+    "confirm_retranscribe": True, "show_task_log": True, "new_archive_parent": "",
+}
+
+
+def settings() -> dict:
+    """All user settings with defaults + type/choice coercion."""
+    cfg = load_config()
+    out: dict = {}
+    for k, dv in SETTINGS_DEFAULTS.items():
+        v = cfg.get(k, dv)
+        try:
+            if isinstance(dv, bool):
+                v = bool(v)
+            elif isinstance(dv, int):
+                v = int(v)
+            elif isinstance(dv, float):
+                v = float(v)
+            elif isinstance(dv, str):
+                v = "" if v is None else str(v)
+        except (TypeError, ValueError):
+            v = dv
+        out[k] = v
+    if out["whisper_model"] not in TR_MODELS:
+        out["whisper_model"] = "medium"
+    if out["whisper_device"] not in TR_DEVICES:
+        out["whisper_device"] = "cuda"
+    if out["transcribe_mode"] not in ("text", "speakers"):
+        out["transcribe_mode"] = "speakers"
+    if out["diar_device"] not in DIAR_DEVICES:
+        out["diar_device"] = "auto"
+    if out["dl_quality"] not in DL_QUALITIES:
+        out["dl_quality"] = "1080"
+    if out["edit_treat"] not in ("auto", "A", "B", "C"):
+        out["edit_treat"] = "auto"
+    if out["whisper_lang"] not in WHISPER_LANGS:
+        out["whisper_lang"] = ""
+    if not (0 <= out["card_style"] <= 2):
+        out["card_style"] = 0
+    return out
+
+
+def save_settings(updates: dict):
+    """Persist any subset of SETTINGS_DEFAULTS keys into config.json (values coerced to their type)."""
+    cfg = load_config()
+    for k, v in updates.items():
+        if k not in SETTINGS_DEFAULTS:
+            continue
+        dv = SETTINGS_DEFAULTS[k]
+        try:
+            if isinstance(dv, bool):
+                v = bool(v)
+            elif isinstance(dv, int):
+                v = int(v)
+            elif isinstance(dv, float):
+                v = float(v)
+            elif isinstance(dv, str):
+                v = "" if v is None else str(v)
+        except (TypeError, ValueError):
+            continue
+        cfg[k] = v
+    save_config(cfg)
+
+
 def tr_settings() -> dict:
     """Current transcription options: {'model', 'device', 'mode'} (mode is 'text' or 'speakers')."""
-    cfg = load_config()
-    model = cfg.get("whisper_model") if cfg.get("whisper_model") in TR_MODELS else "medium"
-    device = cfg.get("whisper_device") if cfg.get("whisper_device") in TR_DEVICES else "cuda"
-    mode = cfg.get("transcribe_mode") if cfg.get("transcribe_mode") in ("text", "speakers") else "speakers"
-    return {"model": model, "device": device, "mode": mode}
+    s = settings()
+    return {"model": s["whisper_model"], "device": s["whisper_device"], "mode": s["transcribe_mode"]}
 
 
 def save_tr_settings(model: str | None = None, device: str | None = None, mode: str | None = None):
-    cfg = load_config()
-    if model in TR_MODELS:
-        cfg["whisper_model"] = model
-    if device in TR_DEVICES:
-        cfg["whisper_device"] = device
-    if mode in ("text", "speakers"):
-        cfg["transcribe_mode"] = mode
-    save_config(cfg)
+    up = {}
+    if model is not None:
+        up["whisper_model"] = model
+    if device is not None:
+        up["whisper_device"] = device
+    if mode is not None:
+        up["transcribe_mode"] = mode
+    save_settings(up)
+
+
+def resolve_treatment(treatment: str | None = None, probe_info: dict | None = None) -> str:
+    """'auto'/'None' -> the Edit-defaults setting -> by orientation (portrait gets blur-fill)."""
+    t = treatment or "auto"
+    if t == "auto":
+        t = settings()["edit_treat"]
+    if t == "auto":
+        pr = probe_info or {}
+        t = "B" if (pr.get("h") or 0) > (pr.get("w") or 0) else "A"
+    return t if t in ("A", "B", "C") else "A"
 
 
 def load_config() -> dict:
@@ -538,15 +632,20 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
     write the transcript directly, so no speaker-less copy is ever created (or backed up).
     """
     log = log or (lambda s: None)
+    st = settings()
+    lang = st["whisper_lang"]
+    prompt = st["whisper_prompt"]
     tag = slug(v["title"], 48)
-    cache = os.path.join(ASR_DIR, f"{tag}__full.json")
+    # default English/no-prompt keeps the historical cache name; other options get their own cache
+    suff = "" if (lang in ("", "en") and not prompt) else "_" + slug(f"{lang or 'auto'}_{prompt[:24]}", 20)
+    cache = os.path.join(ASR_DIR, f"{tag}__full{suff}.json")
     if os.path.exists(cache):
         words = read_json(cache, []) or []
     else:
         log(f"Transcribing full audio: {v['title'][:60]} …")
-        wav = os.path.join(WAV_DIR, f"{tag}__full.wav")
+        wav = os.path.join(WAV_DIR, f"{tag}__full{suff}.wav")
         core._extract(v["mp4"], wav)
-        words = core._transcribe_wav(wav, 0.0, model, device)
+        words = core._transcribe_wav(wav, 0.0, model, device, language=lang, prompt=prompt or None)
         try:
             os.remove(wav)
         except OSError:
@@ -691,11 +790,15 @@ def _next_order(name: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def cut_phrase_clip(phrase: str, name: str, hint: str | None = None, treatment: str = "A",
+def cut_phrase_clip(phrase: str, name: str, hint: str | None = None, treatment: str | None = "auto",
                     model: str = "medium", device: str = "cuda", flip: bool = False,
                     candidates: list[dict] | None = None, chosen: int = 0,
-                    log=None) -> dict:
-    """Locate -> cut -> verify -> sidecar. `candidates` lets the UI reuse prior locate results."""
+                    verify: bool = True, log=None) -> dict:
+    """Locate -> cut -> verify -> sidecar. `candidates` lets the UI reuse prior locate results.
+
+    treatment "auto"/None resolves from Settings (edit_treat), then the source orientation.
+    verify=False skips the ASR round-trip (Settings -> Behaviour -> verify clips after cut).
+    """
     log = log or (lambda s: None)
     if candidates is None:
         log(f"Searching for “{phrase}”…")
@@ -703,6 +806,8 @@ def cut_phrase_clip(phrase: str, name: str, hint: str | None = None, treatment: 
     if not candidates:
         raise RuntimeError(f"No match for “{phrase}”" + (f" in videos matching “{hint}”" if hint else ""))
     r = candidates[chosen]
+    if treatment in (None, "auto"):
+        treatment = resolve_treatment(None, probe(r["mp4"]))
     out = clip_path(name)
     dur = r["t1"] - r["t0"]
     log(f"Cutting {os.path.basename(out)}  [{fmt_tc(r['t0'])} – {fmt_tc(r['t1'])}]  {dur:.1f}s  "
@@ -718,16 +823,22 @@ def cut_phrase_clip(phrase: str, name: str, hint: str | None = None, treatment: 
             "clipped_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
     if r.get("words"):
         meta["cues"] = make_cues(r["words"], r["t0"])
-    log("Round-trip verifying (re-transcribing the clip)…")
-    v = core.verify(out, phrase, device)
-    meta["verify"] = {"ok": v["ok"], "ratio": v["ratio"], "heard": v["heard"]}
+    if verify:
+        log("Round-trip verifying (re-transcribing the clip)…")
+        v = core.verify(out, phrase, device)
+        meta["verify"] = {"ok": v["ok"], "ratio": v["ratio"], "heard": v["heard"]}
+        log(f"Verify: ratio {v['ratio']}  ok={v['ok']}")
+    else:
+        meta["verify"] = {"ok": None, "ratio": None, "skipped": True}
+        log("Round-trip verify skipped (verify clips after cut is off in Settings)")
     write_json(_sidecar(out), meta)
-    log(f"Verify: ratio {v['ratio']}  ok={v['ok']}")
     return meta
 
 
-def cut_range_clip(video: dict, t0: float, t1: float, name: str, treatment: str = "A",
+def cut_range_clip(video: dict, t0: float, t1: float, name: str, treatment: str | None = "auto",
                    flip: bool = False, text: str = "", log=None) -> dict:
+    if treatment in (None, "auto"):
+        treatment = resolve_treatment(None, video.get("probe"))
     out = clip_path(name)
     if treatment == "C":
         _cut_audio_over_card({"mp4": video["mp4"], "t0": t0, "t1": t1, "title": video["title"],
@@ -1316,7 +1427,8 @@ def convert_vtts(root: str | None = None, log=None) -> int:
             # timings sidecar keyed by the transcript's title, so clicks in the UI can seek
             if STUDIO:
                 save_segments({"title": stem, "mp4": ""}, segs, source="subtitles")
-            os.remove(src)
+            if not settings()["keep_vtt"]:
+                os.remove(src)                 # Settings -> Behaviour -> keep .vtt files
             n += 1
             log(f"Transcript from subtitles: {os.path.basename(dst)}  ({len(text):,} chars, {len(segs)} timed lines)")
         except Exception as e:  # noqa: BLE001
@@ -1614,7 +1726,8 @@ def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None
 
     log(f"Detecting speakers in “{v['title'][:60]}” ({fmt_time(dur)}) …")
     progress({"pct": 5, "file": v["title"], "speed": "loading diarization model", "eta": ""})
-    pipe = _diar_pipeline("cuda" if torch.cuda.is_available() else "cpu")
+    dd = settings()["diar_device"]
+    pipe = _diar_pipeline(dd if dd in ("cuda", "cpu") else ("cuda" if torch.cuda.is_available() else "cpu"))
 
     progress({"pct": 15, "file": v["title"], "speed": "diarizing", "eta": ""})
     wav = os.path.join(WAV_DIR, f"_{tag}_diar.wav")

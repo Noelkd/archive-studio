@@ -5,10 +5,7 @@ import os
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
-                               QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from . import bridge as br
 from .player import VideoPlayer
@@ -55,23 +52,14 @@ class SearchPage(QWidget):
         self.ed_name = QLineEdit()
         self.ed_name.setPlaceholderText("clip name (auto)")
         self.ed_name.textEdited.connect(lambda *_: setattr(self, "_name_touched", True))
-        self.cmb_treat = QComboBox()
-        for label, _ in TREATMENTS:
-            self.cmb_treat.addItem(label)
-        self.chk_flip = QCheckBox("Upside-down source (rotate 180°)")
-        self.chk_flip.setToolTip("Applies hflip+vflip before scaling (for phone footage filmed upside down)")
-        self.chk_add = QCheckBox("Add to timeline after cut")
-        self.chk_add.setChecked(True)
 
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Name:"))
         row2.addWidget(self.ed_name, 2)
-        row2.addWidget(QLabel("Treatment:"))
-        row2.addWidget(self.cmb_treat, 1)
-        row2.addWidget(self.chk_flip)
-        row3 = QHBoxLayout()
-        row3.addWidget(self.chk_add)
-        row3.addStretch()
+        lbl_opts = QLabel("Treatment / rotate / timeline / verify: Settings → Editing defaults")
+        lbl_opts.setStyleSheet("color:#777; font-size:8.5pt;")
+        self.lbl_opts = lbl_opts
+        row2.addWidget(lbl_opts)
 
         # ---- transcript hits
         self.tbl_hits = QTableWidget(0, 5)
@@ -99,7 +87,7 @@ class SearchPage(QWidget):
             self.tbl_cands.setColumnWidth(c, w)
         self.tbl_cands.itemSelectionChanged.connect(self._cand_selected)
 
-        btn_cut = QPushButton("Cut this clip  (locate → cut → verify)")
+        btn_cut = QPushButton("Cut this clip  (locate → cut)")
         btn_cut.setObjectName("primary")
         btn_cut.clicked.connect(self.cut)
         self.lbl_status = QLabel("Type a phrase and press Enter. Transcript search is instant; Locate runs Whisper on a 70 s window around the guess.")
@@ -131,7 +119,6 @@ class SearchPage(QWidget):
         lay = QVBoxLayout(self)
         lay.addLayout(row1)
         lay.addLayout(row2)
-        lay.addLayout(row3)
         lay.addWidget(split, 1)
 
     # ------------------------------------------------------------------ naming
@@ -229,23 +216,25 @@ class SearchPage(QWidget):
         name = self.ed_name.text().strip() or f"{self.win.next_clip_order():03d}_{br.slug(phrase, 40)}"
         if not self.ed_name.text().strip():
             self.ed_name.setText(name)
-        if os.path.exists(br.clip_path(name)):
+        st = br.tr_settings()
+        cfg = br.settings()
+        if os.path.exists(br.clip_path(name)) and cfg["confirm_overwrite"]:
             if QMessageBox.question(self, "Overwrite clip?", f"build/clips/{name}.mp4 already exists.\nOverwrite it?") != QMessageBox.Yes:
                 return
-        treat = TREATMENTS[self.cmb_treat.currentIndex()][1]
         hint = self.ed_hint.text().strip() or None
         cands = self.cands if (self.cands and self._cand_phrase == phrase) else None
         chosen = max(0, self.tbl_cands.currentRow()) if cands else 0
-        st = br.tr_settings()
-        self.win.run_task("Cutting + verifying clip", br.cut_phrase_clip, self._cut_done,
-                          phrase, name, hint, treat, st["model"], st["device"],
-                          self.chk_flip.isChecked(), cands, chosen)
+        # treatment "auto" resolves in cut_phrase_clip from Settings → Editing defaults
+        self.win.run_task("Cutting + verifying clip" if cfg["verify_clips"] else "Cutting clip",
+                          br.cut_phrase_clip, self._cut_done,
+                          phrase, name, hint, "auto", st["model"], st["device"],
+                          cfg["edit_flip"], cands, chosen, cfg["verify_clips"])
 
     def _cut_done(self, meta):
         self.win.refresh_library()
         self.win.log(f"Clip ready: {meta['clip']}  ({meta['dur']}s, treatment {meta['treatment']}, "
-                     f"verify {meta['verify']['ratio']})")
-        if self.chk_add.isChecked():
+                     f"verify {meta['verify'].get('ratio')})")
+        if br.settings()["edit_add_timeline"]:
             self.win.timeline.add_clip_by_name(os.path.basename(meta["clip"])[:-4])
         QGuiApplication.clipboard().setText(os.path.basename(meta["clip"])[:-4])
         self.lbl_status.setText(f"✓ {os.path.basename(meta['clip'])} — {meta['dur']}s, verify "

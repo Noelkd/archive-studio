@@ -1,22 +1,17 @@
-"""page_download.py - Import & Download: new archive, YouTube/site downloads (yt-dlp), local file import."""
+"""page_download.py - Import & Download: new archive, YouTube/site downloads (yt-dlp), local file import.
+
+Kept deliberately simple: destination, URL box, Download / Stop / Import buttons. Quality, limits,
+subtitles and auto-transcribe live in Settings → Import & Download.
+"""
 from __future__ import annotations
 
-import os
 import sys
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
-                               QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar,
-                               QPushButton, QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFileDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from . import bridge as br
-
-QUALITIES = [
-    ("Best up to 1080p (mp4)", "1080"),
-    ("Best up to 720p (mp4)", "720"),
-    ("Best up to 480p (mp4)", "480"),
-    ("Best available (any size)", "best"),
-]
 
 
 class DownloadPage(QWidget):
@@ -46,44 +41,7 @@ class DownloadPage(QWidget):
             "https://www.youtube.com/watch?v=…\n"
             "https://www.youtube.com/@channelname/videos\n"
             "https://vimeo.com/…")
-        self.ed_urls.setFixedHeight(130)
-
-        self.cmb_quality = QComboBox()
-        for label, _ in QUALITIES:
-            self.cmb_quality.addItem(label)
-        self.sp_max = QSpinBox()
-        self.sp_max.setRange(0, 100000)
-        self.sp_max.setValue(0)
-        self.sp_max.setSpecialValueText("all")
-        self.sp_max.setSuffix(" items")
-        self.sp_max.setToolTip("0 = download the whole playlist/channel")
-        self.chk_playlist = QCheckBox("Whole playlist / channel")
-        self.chk_playlist.setChecked(True)
-        self.chk_subs = QCheckBox("Download subtitles (incl. auto-generated) → Transcripts\\<title>.txt")
-        self.chk_subs.setChecked(True)
-        self.chk_transcribe = QCheckBox("Transcribe videos without subtitles (Whisper)")
-        self.cmb_model = QComboBox()
-        self.cmb_model.addItems(["medium", "small.en", "large-v3", "large-v2", "base.en"])
-        self.cmb_device = QComboBox()
-        self.cmb_device.addItems(["cuda", "cpu"])
-
-        row_a = QHBoxLayout()
-        row_a.addWidget(QLabel("Quality:"))
-        row_a.addWidget(self.cmb_quality)
-        row_a.addSpacing(10)
-        row_a.addWidget(QLabel("Limit:"))
-        row_a.addWidget(self.sp_max)
-        row_a.addSpacing(10)
-        row_a.addWidget(self.chk_playlist)
-        row_a.addStretch()
-        row_b = QHBoxLayout()
-        row_b.addWidget(self.chk_subs)
-        row_b.addStretch()
-        row_c = QHBoxLayout()
-        row_c.addWidget(self.chk_transcribe)
-        row_c.addWidget(self.cmb_model)
-        row_c.addWidget(self.cmb_device)
-        row_c.addStretch()
+        self.ed_urls.setFixedHeight(170)
 
         self.btn_download = QPushButton("Download")
         self.btn_download.setObjectName("primary")
@@ -103,6 +61,9 @@ class DownloadPage(QWidget):
         brow.addSpacing(18)
         brow.addWidget(btn_import)
         brow.addStretch()
+        self.lbl_opts = QLabel("Quality / limit / subtitles: Settings → Import & Download")
+        self.lbl_opts.setStyleSheet("color:#777; font-size:8.5pt;")
+        brow.addWidget(self.lbl_opts)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
@@ -120,9 +81,6 @@ class DownloadPage(QWidget):
         bl = QVBoxLayout(box)
         bl.setContentsMargins(10, 8, 10, 10)
         bl.addWidget(self.ed_urls)
-        bl.addLayout(row_a)
-        bl.addLayout(row_b)
-        bl.addLayout(row_c)
         bl.addLayout(brow)
         bl.addWidget(self.progress)
         bl.addWidget(self.lbl_cur)
@@ -164,17 +122,16 @@ class DownloadPage(QWidget):
         if not urls:
             QMessageBox.information(self, "No URL", "Paste at least one URL.")
             return
-        if not self.chk_playlist.isChecked() and any("list=" in u or "/@" in u or "/playlist" in u for u in urls):
-            pass
-        if self.chk_transcribe.isChecked():
+        st = br.settings()
+        if st["auto_transcribe"]:
             self.win.append_log("Note: transcription of downloaded videos runs after each download finishes.")
         self.progress.setValue(0)
         self.lbl_cur.setText("Starting download…")
         ok = self.win.run_task(
             "Downloading", br.download_urls, self._done, urls, br.ROOT,
-            QUALITIES[self.cmb_quality.currentIndex()][1], self.chk_subs.isChecked(),
-            self.chk_playlist.isChecked(), self.sp_max.value(), self.chk_transcribe.isChecked(),
-            self.cmb_model.currentText(), self.cmb_device.currentText(), on_progress=self._on_progress)
+            st["dl_quality"], st["dl_subs"], st["dl_playlist"], st["dl_max"],
+            st["auto_transcribe"], st["whisper_model"], st["whisper_device"],
+            on_progress=self._on_progress)
         if ok:
             self.btn_stop.setEnabled(True)
 

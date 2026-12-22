@@ -112,8 +112,15 @@ Not in git: `venv/`, `ffmpeg/ffmpeg*`, `build/`, caches, local settings — setu
   `%LOCALAPPDATA%\Archive Studio\config.json` (Windows) or
   `~/.config/Archive Studio/config.json` (Linux).
 - ffmpeg is looked up in `ffmpeg/` next to the app, then `<archive>/tools/ffmpeg/`, then `PATH`.
-- Transcription options (Whisper model, device, and whether transcripts get speaker labels)
-  live in **Settings → Transcription settings…** (Ctrl+,), stored in the config file. The pages
-  just have the Transcribe / Locate buttons. Defaults: `medium` on `cuda`, speaker labels on.
+- Every preference lives in **Settings → Settings…** (Ctrl+,), stored in the config file; the
+  pages keep only their fields and action buttons. Tabs:
+  **Transcription** (Whisper model, device, language, prompt, speaker-label mode + device,
+  Hugging Face sign-in check) · **Import & Download** (quality, limit, playlist, subtitles,
+  auto-transcribe) · **Editing defaults** (treatment auto/A/B/C, rotate 180°, add to timeline,
+  verify clips) · **Title Cards** (default style, duration) · **Timeline & Export** (loudness
+  pass + target LUFS, SRT, re-encode, target runtime, default output name) ·
+  **Behaviour & Paths** (reopen last archive, overwrite/re-transcribe prompts, task log,
+  keep `.vtt` files, new-archive location, ffmpeg executable). Defaults: `medium` on `cuda`,
+  speaker labels on, 1080p downloads, −14 LUFS, 20-minute target.
 - CI runs the smoke test on Linux (offscreen GUI, card rendering with fallback fonts, cuts,
   assembly) as well as compile/import checks.
