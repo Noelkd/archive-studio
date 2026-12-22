@@ -8,9 +8,11 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+                               QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
+                               QScrollArea, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
 
 from . import bridge as br
 
@@ -40,14 +42,14 @@ class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumSize(780, 560)
+        self.setMinimumSize(920, 720)
         self.st = br.settings()
         self.diar_ok, self.diar_msg = br.diarization_status()
 
         lay = QVBoxLayout(self)
         self.tabs = QTabWidget()
         lay.addWidget(self.tabs, 1)
-        self.tabs.addTab(self._tab_transcription(), "Transcription")
+        self.tabs.addTab(self._wrap(self._tab_transcription()), "Transcription")
         self.tabs.addTab(self._tab_download(), "Import && Download")
         self.tabs.addTab(self._tab_editing(), "Editing defaults")
         self.tabs.addTab(self._tab_cards(), "Title Cards")
@@ -60,6 +62,14 @@ class SettingsDialog(QDialog):
         lay.addWidget(bb)
 
     # ================================================================ tabs
+    @staticmethod
+    def _wrap(widget: QWidget) -> QScrollArea:
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setWidget(widget)
+        return sc
+
     def _tab_transcription(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
@@ -80,8 +90,15 @@ class SettingsDialog(QDialog):
         self.cmb_device = QComboBox()
         self.cmb_device.addItems(br.TR_DEVICES)
         self.cmb_device.setCurrentText(st["whisper_device"])
-        self.cmb_device.setToolTip("cuda = NVIDIA GPU (much faster); cpu = works everywhere, slower")
+        self.cmb_device.setToolTip("auto = CUDA when available, else CPU; cuda = NVIDIA GPU (fast); "
+                                   "cpu = works everywhere, slower")
         form.addRow("Device:", self.cmb_device)
+        ci = br.cuda_info()
+        self.lbl_dev = QLabel(("[ok] CUDA available — " + ci["name"]) if ci["available"]
+                              else "[i] No CUDA device — transcription runs on the CPU (" + str(ci["error"]) + ")")
+        self.lbl_dev.setStyleSheet("color:#7c7;" if ci["available"] else "color:#c90;")
+        self.lbl_dev.setWordWrap(True)
+        form.addRow("", self.lbl_dev)
 
         self.cmb_lang = QComboBox()
         for code in br.WHISPER_LANGS:
@@ -109,6 +126,11 @@ class SettingsDialog(QDialog):
         self.cmb_diar_dev.setCurrentText(st["diar_device"])
         self.cmb_diar_dev.setToolTip("auto = GPU when available. Speaker labels are slower than Whisper.")
         form.addRow("Speaker-labels device:", self.cmb_diar_dev)
+
+        self.chk_keep_spk = QCheckBox("Keep speaker labels when re-transcribing text-only "
+                                      "(re-aligns the saved speaker turns to the new words — no diarization run)")
+        self.chk_keep_spk.setChecked(st["keep_speakers"])
+        form.addRow("", self.chk_keep_spk)
         v.addLayout(form)
 
         if not self.diar_ok:
@@ -118,7 +140,7 @@ class SettingsDialog(QDialog):
             note.setStyleSheet("color:#c90;")
             v.addWidget(note)
 
-        # Hugging Face (needed for speaker labels)
+        # ---- Hugging Face (needed for speaker labels)
         self.lbl_hf = QLabel("")
         self.lbl_hf.setWordWrap(True)
         self.lbl_hf.setStyleSheet("color:#999;")
@@ -128,17 +150,143 @@ class SettingsDialog(QDialog):
         hf_row.addWidget(self.lbl_hf, 1)
         hf_row.addWidget(btn_hf)
         v.addLayout(hf_row)
+
+        # ---- Corrections & vocabulary
+        v.addWidget(QLabel("<b>Corrections &amp; vocabulary</b>"))
+        v.addWidget(_hint("Find → replace applied to every transcript this app writes (timings stay intact; "
+                          "works on cached words too). Replacements are also fed to Whisper as vocabulary hints."))
+        self.tbl_corr = QTableWidget(0, 2)
+        self.tbl_corr.setHorizontalHeaderLabels(["Heard as (ASR)", "Replace with"])
+        self.tbl_corr.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_corr.verticalHeader().setVisible(False)
+        self.tbl_corr.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_corr.setMinimumHeight(96)
+        self.tbl_corr.setMaximumHeight(140)
+        for a, b in st["corrections"]:
+            self._add_corr_row(a, b)
+        cb = QHBoxLayout()
+        btn_add_c = QPushButton("Add row")
+        btn_add_c.clicked.connect(lambda: (self._add_corr_row("", ""),
+                                           self.tbl_corr.editItem(self.tbl_corr.item(self.tbl_corr.rowCount() - 1, 0))))
+        btn_rm_c = QPushButton("Remove selected")
+        btn_rm_c.clicked.connect(self._rm_corr_row)
+        cb.addWidget(btn_add_c)
+        cb.addWidget(btn_rm_c)
+        cb.addStretch()
+        v.addWidget(self.tbl_corr)
+        v.addLayout(cb)
+
+        # ---- Whisper models on this PC (cache status, download, space)
+        v.addWidget(QLabel("<b>Whisper models on this PC</b>"))
+        self.tbl_models = QTableWidget(0, 3)
+        self.tbl_models.setHorizontalHeaderLabels(["Model", "Status", "Size"])
+        self.tbl_models.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.tbl_models.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tbl_models.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.tbl_models.verticalHeader().setVisible(False)
+        self.tbl_models.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_models.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_models.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tbl_models.setMinimumHeight(130)
+        self.tbl_models.setMaximumHeight(170)
+        self.lbl_space = QLabel("")
+        self.lbl_space.setStyleSheet("color:#9a9a9a;")
+        self.lbl_space.setWordWrap(True)
+        btn_dl = QPushButton("Download / refresh selected model")
+        btn_dl.setToolTip("Fetch the highlighted model into the local cache now (needs internet)")
+        btn_dl.clicked.connect(self._download_selected_model)
+        rowm = QHBoxLayout()
+        rowm.addWidget(self.lbl_space, 1)
+        rowm.addWidget(btn_dl)
+        self.lbl_dl = QLabel("")
+        self.lbl_dl.setStyleSheet("color:#9a9a9a;")
+        self.lbl_dl.setWordWrap(True)
+        v.addWidget(self.tbl_models)
+        v.addLayout(rowm)
+        v.addWidget(self.lbl_dl)
+        self._dl_worker = None
+        self._refresh_models()
+
         v.addWidget(_hint("Speaker labels need a one-time Hugging Face token: accept the terms on "
                           "pyannote/speaker-diarization-community-1, pyannote/segmentation-3.0 and "
                           "pyannote/embedding, create a read token, then run "
                           "venv\\Scripts\\hf.exe auth login (Windows) or venv/bin/hf auth login (Linux)."))
-        v.addWidget(_hint("Changed the model, language, prompt or speaker-label mode after a transcript "
-                          "was made? Videos & Transcripts marks such transcripts with “made with other "
-                          "settings” — press “Re-transcribe selected” (or just Transcribe selected on an "
-                          "already-transcribed video) to redo them with these settings."))
+        v.addWidget(_hint("Changed the model, language, prompt, corrections or speaker-label mode after a "
+                          "transcript was made? Videos & Transcripts marks such transcripts with “made with "
+                          "other settings” — press “Re-transcribe selected” (or Transcribe selected on an "
+                          "already-transcribed video, or “Transcribe with…” for a one-off run)."))
         v.addStretch()
         self._check_hf(silent=True)
         return w
+
+    # ---- corrections table helpers
+    def _add_corr_row(self, a: str = "", b: str = ""):
+        r = self.tbl_corr.rowCount()
+        self.tbl_corr.insertRow(r)
+        self.tbl_corr.setItem(r, 0, QTableWidgetItem(a))
+        self.tbl_corr.setItem(r, 1, QTableWidgetItem(b))
+
+    def _rm_corr_row(self):
+        rows = sorted({i.row() for i in self.tbl_corr.selectedIndexes()}, reverse=True)
+        for r in rows:
+            self.tbl_corr.removeRow(r)
+
+    def _corrections_value(self) -> list[list[str]]:
+        out = []
+        for r in range(self.tbl_corr.rowCount()):
+            it0, it1 = self.tbl_corr.item(r, 0), self.tbl_corr.item(r, 1)
+            a = (it0.text().strip() if it0 else "")
+            b = (it1.text().strip() if it1 else "")
+            if a:
+                out.append([a, b])
+        return out
+
+    # ---- model cache helpers
+    def _refresh_models(self):
+        inf = br.model_cache_info()
+        self.tbl_models.setRowCount(len(inf["models"]))
+        for r, m in enumerate(inf["models"]):
+            self.tbl_models.setItem(r, 0, QTableWidgetItem(m["name"]))
+            if m["downloaded"]:
+                status = f"[ok] downloaded — {m['bytes'] / 1e6:,.0f} MB on disk"
+                size = f"{m['bytes'] / 1e6:,.0f} MB"
+            else:
+                status = f"not downloaded — about {m['approx_mb']:,} MB to fetch"
+                size = f"~{m['approx_mb']:,} MB"
+            self.tbl_models.setItem(r, 1, QTableWidgetItem(status))
+            self.tbl_models.setItem(r, 2, QTableWidgetItem(size))
+        used_gb = inf["used_bytes"] / 1e9
+        free = inf["disk_free"]
+        drive = os.path.splitdrive(inf["cache_dir"])[0] or ""
+        txt = f"Space: Whisper models use {used_gb:,.2f} GB"
+        if free is not None:
+            txt += f" · {free / 1e9:,.1f} GB free on {drive or 'disk'}"
+            if inf.get("disk_total"):
+                txt += f" of {inf['disk_total'] / 1e9:,.1f} GB"
+        txt += f" · cache folder: {inf['cache_dir']}"
+        self.lbl_space.setText(txt)
+        sel = self.tbl_models.currentRow()
+        if sel < 0 and inf["models"]:
+            self.tbl_models.selectRow(0)
+
+    def _download_selected_model(self):
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            return
+        r = self.tbl_models.currentRow()
+        models = br.model_cache_info()["models"]
+        if not (0 <= r < len(models)):
+            QMessageBox.information(self, "Model", "Select a model row first.")
+            return
+        name = models[r]["name"]
+        from .workers import Worker
+        self.lbl_dl.setText(f"Downloading Whisper model {name} …")
+        w = Worker(br.download_model, name)
+        w.log.connect(lambda s_: self.lbl_dl.setText(str(s_)[:220]))
+        w.done.connect(lambda res_: (self._refresh_models(),
+                                     self.lbl_dl.setText(f"Model {res_.get('name', name)} ready.")))
+        w.failed.connect(lambda e: self.lbl_dl.setText(f"Download failed: {str(e).splitlines()[0]}"))
+        self._dl_worker = w
+        w.start()
 
     def _check_hf(self, silent: bool = False):
         try:
@@ -342,7 +490,22 @@ class SettingsDialog(QDialog):
             self.ed_ffmpeg.setText(p)
 
     # ================================================================ save
+    def _download_running(self) -> bool:
+        return self._dl_worker is not None and self._dl_worker.isRunning()
+
+    def closeEvent(self, event):
+        if self._download_running():
+            QMessageBox.information(self, "Download in progress",
+                                    "Wait for the Whisper model download to finish before closing Settings.")
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _save(self):
+        if self._download_running():
+            QMessageBox.information(self, "Download in progress",
+                                    "Wait for the Whisper model download to finish before saving.")
+            return
         br.save_settings({
             "whisper_model": self.cmb_model.currentText(),
             "whisper_device": self.cmb_device.currentText(),
@@ -350,6 +513,8 @@ class SettingsDialog(QDialog):
             "whisper_prompt": self.ed_prompt.text().strip(),
             "transcribe_mode": "speakers" if self.cmb_mode.currentIndex() == 1 else "text",
             "diar_device": self.cmb_diar_dev.currentText(),
+            "keep_speakers": self.chk_keep_spk.isChecked(),
+            "corrections": self._corrections_value(),
             "dl_quality": self.cmb_quality.currentData() or "1080",
             "dl_max": int(self.sp_max.value()),
             "dl_playlist": self.chk_playlist.isChecked(),

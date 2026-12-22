@@ -11,10 +11,133 @@ import os
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+                               QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QSplitter,
+                               QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange,
+                               QTextEdit, QVBoxLayout, QWidget)
 
 from . import bridge as br
 from .player import VideoPlayer
+
+
+class SpeakerCountDialog(QDialog):
+    """Per-video speaker count choice, shown before diarization (auto / 1 / 2 / 3 / 4+)."""
+
+    def __init__(self, parent, title: str, detail: str, default="auto"):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(560)
+        self.choice = default
+        lay = QVBoxLayout(self)
+        lbl = QLabel(detail)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        form = QFormLayout()
+        self.cmb = QComboBox()
+        for key, label in br.SPEAKER_COUNTS:
+            self.cmb.addItem(label, key)
+        idx = [k for k, _ in br.SPEAKER_COUNTS].index(default) if default in [k for k, _ in br.SPEAKER_COUNTS] else 0
+        self.cmb.setCurrentIndex(idx)
+        form.addRow("Number of speakers:", self.cmb)
+        lay.addLayout(form)
+        self.lbl_note = QLabel("")
+        self.lbl_note.setWordWrap(True)
+        self.lbl_note.setStyleSheet("color:#c90;")
+        lay.addWidget(self.lbl_note)
+        self.cmb.currentIndexChanged.connect(self._note)
+        self._note()
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _note(self):
+        if self.cmb.currentData() == "4+":
+            self.lbl_note.setText(
+                "4+ speakers is only a hint (minimum of 4): the more voices there are, the harder it is "
+                "to tell them apart, so the labels are less reliable than for 1–3. Check the result and "
+                "re-run with a fixed count if it looks wrong.")
+        else:
+            self.lbl_note.setText("")
+
+    def _ok(self):
+        self.choice = self.cmb.currentData()
+        self.accept()
+
+
+class TranscribeWithDialog(QDialog):
+    """One-off transcription options for the selected rows (Settings are not changed)."""
+
+    def __init__(self, parent, n_videos: int):
+        super().__init__(parent)
+        self.setWindowTitle("Transcribe with…")
+        self.setMinimumWidth(580)
+        st = br.tr_settings()
+        s = br.settings()
+        diar_ok, diar_msg = br.diarization_status()
+        lay = QVBoxLayout(self)
+        lbl = QLabel(f"One-off options for {n_videos} selected video(s). They apply to this run only — "
+                     "your Settings stay as they are.")
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        form = QFormLayout()
+        self.cmb_model = QComboBox()
+        for m_ in br.TR_MODELS:
+            self.cmb_model.addItem(m_, m_)
+        self.cmb_model.setCurrentText(st["model"])
+        form.addRow("Whisper model:", self.cmb_model)
+        self.cmb_device = QComboBox()
+        self.cmb_device.addItems(br.TR_DEVICES)
+        self.cmb_device.setCurrentText(s["whisper_device"])
+        form.addRow("Device:", self.cmb_device)
+        self.cmb_lang = QComboBox()
+        for code in br.WHISPER_LANGS:
+            self.cmb_lang.addItem({"": "Auto-detect", "en": "English"}.get(code, code), code)
+        self.cmb_lang.setCurrentIndex(max(0, br.WHISPER_LANGS.index(s["whisper_lang"])))
+        form.addRow("Language:", self.cmb_lang)
+        self.ed_prompt = QLineEdit(s["whisper_prompt"])
+        self.ed_prompt.setPlaceholderText("optional: names / jargon to help Whisper")
+        form.addRow("Prompt:", self.ed_prompt)
+        self.chk_speakers = QCheckBox("Add speaker labels")
+        self.chk_speakers.setChecked(st["mode"] == "speakers" and diar_ok)
+        self.chk_speakers.setEnabled(diar_ok)
+        form.addRow("", self.chk_speakers)
+        self.cmb_count = QComboBox()
+        for key, label in br.SPEAKER_COUNTS:
+            self.cmb_count.addItem(label, key)
+        self.cmb_count.setEnabled(self.chk_speakers.isChecked())
+        self.chk_speakers.toggled.connect(self.cmb_count.setEnabled)
+        form.addRow("Speakers:", self.cmb_count)
+        self.chk_force = QCheckBox("Redo from scratch: ignore cached Whisper words and existing transcripts "
+                                   "(recommended when changing model / language / prompt)")
+        self.chk_force.setChecked(True)
+        form.addRow("", self.chk_force)
+        lay.addLayout(form)
+        if not diar_ok:
+            w = QLabel("Speaker labels unavailable here: " + diar_msg)
+            w.setWordWrap(True)
+            w.setStyleSheet("color:#c90;")
+            lay.addWidget(w)
+        note = QLabel("Transcripts made this way are flagged “made with other settings” until your Settings "
+                      "match or you re-transcribe them normally.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#888; font-size:8.5pt;")
+        lay.addWidget(note)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def options(self) -> dict:
+        speakers = self.chk_speakers.isChecked()
+        return {"overrides": {"whisper_model": self.cmb_model.currentText(),
+                              "whisper_device": self.cmb_device.currentText(),
+                              "whisper_lang": self.cmb_lang.currentData() or "",
+                              "whisper_prompt": self.ed_prompt.text().strip()},
+                "speakers": speakers,
+                "num_speakers": self.cmb_count.currentData() if speakers else None,
+                "force": self.chk_force.isChecked()}
 
 
 class NameSpeakersDialog(QDialog):
@@ -176,6 +299,14 @@ class VideosPage(QWidget):
                                  "video(s) with the current Settings (model, device, language, prompt, "
                                  "speaker labels). The previous transcript is kept once as <name>.orig.txt.")
         self.btn_retr.clicked.connect(self._retranscribe)
+        self.btn_with = QPushButton("Transcribe with…")
+        self.btn_with.setToolTip("One-off options for the selected video(s): model, device, language, prompt, "
+                                 "speaker labels & speaker count. Settings are not changed.")
+        self.btn_with.clicked.connect(self._transcribe_with)
+        self.btn_stop_tr = QPushButton("Stop")
+        self.btn_stop_tr.setToolTip("Stop the running transcription / speaker labelling after the current step")
+        self.btn_stop_tr.setEnabled(False)
+        self.btn_stop_tr.clicked.connect(self._stop_transcription)
         # one context button: "Add speaker labels" for a plain transcript, "Name speakers…" once labelled
         self.btn_names = QPushButton("Add speaker labels")
         self.btn_names.setToolTip("Detect who spoke when and label the transcript paragraphs")
@@ -200,12 +331,10 @@ class VideosPage(QWidget):
         tr_row.addWidget(self.btn_transcribe)
         tr_row.addWidget(self.btn_missing)
         tr_row.addWidget(self.btn_retr)
+        tr_row.addWidget(self.btn_with)
         tr_row.addWidget(self.btn_names)
+        tr_row.addWidget(self.btn_stop_tr)
         tr_row.addStretch()
-        lbl_opts = QLabel("Options: Settings → Transcription")
-        lbl_opts.setStyleSheet("color:#777; font-size:8.5pt;")
-        self.lbl_tr_opts = lbl_opts
-        tr_row.addWidget(lbl_opts)
 
         bottom_right = QWidget()
         brv = QVBoxLayout(bottom_right)
@@ -478,14 +607,28 @@ class VideosPage(QWidget):
                    + (", speaker labels on" if speakers else ", text only"))
         return speakers, st["model"], st["device"], summary, note
 
-    def _start_batch(self, vids, model, device, speakers, force: bool):
+    def _start_batch(self, vids, model, device, speakers, force: bool, num_speakers=None):
         label = "Re-transcribing" if force else "Transcribing"
         if len(vids) > 1:
             label += f" {len(vids)} videos"
         elif vids:
             label += f": {vids[0]['title'][:40]}"
+        br.clear_transcription_cancel()
+        self.btn_stop_tr.setEnabled(True)
         self.win.run_task(label, self._batch_job, self._transcribed, vids, model, device,
-                          speakers, force, on_progress=self._progress)
+                          speakers, force, num_speakers, on_progress=self._progress)
+
+    def _stop_transcription(self):
+        br.cancel_transcription()
+        self.btn_stop_tr.setEnabled(False)
+        self.win.status_msg("Stopping after the current step…")
+
+    def _ask_speaker_count(self, title: str, detail: str):
+        """SpeakerCountDialog wrapper; returns the chosen count ('auto'/1/2/3/'4+') or None if cancelled."""
+        dlg = SpeakerCountDialog(self, title, detail, "auto")
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        return dlg.choice
 
     def _transcribe(self):
         vids = self.selected_videos()
@@ -498,24 +641,36 @@ class VideosPage(QWidget):
         confirm = br.settings()["confirm_retranscribe"]
         have = [v for v in vids if v.get("has_transcript")]
         force = False
-        if len(have) == len(vids) and vids:
-            # everything selected is already transcribed: offer to redo it with the current settings
-            if confirm and QMessageBox.question(
-                    self, "Re-transcribe?",
-                    f"All {len(vids)} selected video(s) already have a transcript.\n\n"
-                    f"Re-transcribe with the current settings ({summary})?\n\n"
-                    "Existing transcripts are kept once as <name>.orig.txt.") != QMessageBox.Yes:
+        num_speakers = None
+        if speakers and len(vids) == 1:
+            # single video + speaker labels: the per-video speaker count dialog doubles as confirm
+            detail = (f"“{vids[0]['title'][:70]}”\n\n{summary}\n\n"
+                      + ("This video already has a transcript — it will be redone; the original is kept once "
+                         "as <name>.orig.txt.\n\n" if have else "")
+                      + "How many speakers should be expected?")
+            num_speakers = self._ask_speaker_count("Transcribe with speaker labels", detail)
+            if num_speakers is None:
                 return
-            force = True
-        elif have and speakers and confirm:
-            if QMessageBox.question(self, "Re-run with speaker labels?",
-                                    f"{len(have)} of {len(vids)} selected video(s) already have a transcript.\n"
-                                    f"They will be re-transcribed and re-labelled using current settings ({summary}).\n"
-                                    "The original transcript is kept once as <name>.orig.txt.\n\n"
-                                    "Continue?") != QMessageBox.Yes:
-                return
-            force = True
-        self._start_batch(vids, model, device, speakers, force)
+            force = bool(have)
+        else:
+            if len(have) == len(vids) and vids:
+                # everything selected is already transcribed: offer to redo it with the current settings
+                if confirm and QMessageBox.question(
+                        self, "Re-transcribe?",
+                        f"All {len(vids)} selected video(s) already have a transcript.\n\n"
+                        f"Re-transcribe with the current settings ({summary})?\n\n"
+                        "Existing transcripts are kept once as <name>.orig.txt.") != QMessageBox.Yes:
+                    return
+                force = True
+            elif have and speakers and confirm:
+                if QMessageBox.question(self, "Re-run with speaker labels?",
+                                        f"{len(have)} of {len(vids)} selected video(s) already have a transcript.\n"
+                                        f"They will be re-transcribed and re-labelled using current settings ({summary}).\n"
+                                        "The original transcript is kept once as <name>.orig.txt.\n\n"
+                                        "Continue?") != QMessageBox.Yes:
+                    return
+                force = True
+        self._start_batch(vids, model, device, speakers, force, num_speakers)
 
     def _retranscribe(self):
         """Redo the selected video(s) from scratch with the current Settings, ignoring caches."""
@@ -526,14 +681,23 @@ class VideosPage(QWidget):
         speakers, model, device, summary, note = self._tr_plan()
         if note:
             self.win.log(note)
-        if br.settings()["confirm_retranscribe"]:
+        num_speakers = None
+        if speakers and len(vids) == 1:
+            detail = (f"Re-transcribe “{vids[0]['title'][:70]}” from scratch:\n\n{summary}\n\n"
+                      "Cached Whisper words and existing transcripts are ignored and replaced.\n"
+                      "The previous transcript is kept once as <name>.orig.txt.\n\n"
+                      "How many speakers should be expected?")
+            num_speakers = self._ask_speaker_count("Re-transcribe with speaker labels", detail)
+            if num_speakers is None:
+                return
+        elif br.settings()["confirm_retranscribe"]:
             if QMessageBox.question(
                     self, "Re-transcribe with current settings?",
                     f"Re-transcribe {len(vids)} video(s) from scratch:\n\n    {summary}\n\n"
                     "Cached Whisper words and existing transcripts are ignored and replaced.\n"
                     "The previous transcript is kept once as <name>.orig.txt.") != QMessageBox.Yes:
                 return
-        self._start_batch(vids, model, device, speakers, True)
+        self._start_batch(vids, model, device, speakers, True, num_speakers)
 
     def _transcribe_missing(self):
         vids = [v for v in self.filtered if not v.get("has_transcript")]
@@ -550,18 +714,47 @@ class VideosPage(QWidget):
                 return
         self._start_batch(vids, model, device, speakers, False)
 
+    def _transcribe_with(self):
+        """One-off transcription options for the selected rows (Settings unchanged)."""
+        vids = self.selected_videos()
+        if not vids:
+            QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
+            return
+        dlg = TranscribeWithDialog(self, len(vids))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        opt = dlg.options()
+        if opt["speakers"] and not br.diarization_status()[0]:
+            self.win.log("Speaker labels are unavailable here — transcribing as text only.")
+            opt["speakers"] = False
+        br.clear_transcription_cancel()
+        self.btn_stop_tr.setEnabled(True)
+        self.win.run_task(f"Transcribing {len(vids)} video(s) with one-off options", self._with_job,
+                          self._transcribed, vids, opt["overrides"], opt["speakers"],
+                          opt["num_speakers"], opt["force"], on_progress=self._progress)
+
     @staticmethod
-    def _batch_job(vids, model, device, speakers, force=False, log=None, progress=None):
-        return br.transcribe_many(vids, model, device, speakers, log, progress, force)
+    def _with_job(vids, overrides, speakers, num_speakers, force, log=None, progress=None):
+        return br.transcribe_with_options(vids, overrides, speakers, num_speakers, force, log, progress)
+
+    @staticmethod
+    def _batch_job(vids, model, device, speakers, force=False, num_speakers=None, log=None, progress=None):
+        return br.transcribe_many(vids, model, device, speakers, log, progress, force, num_speakers)
 
     def _progress(self, d: dict):
         self.win.status_msg(f"Transcribing {d.get('index')}/{d.get('total')}: {d.get('title', '')[:60]}")
 
     def _transcribed(self, results):
+        self.btn_stop_tr.setEnabled(False)
         if isinstance(results, dict):
             results = [results]
-        spk = [r for r in results if r.get("speakers")]
-        msg = f"Transcribed {len(results)} video(s)"
+        sent = next((r for r in results if r.get("cancelled")), None)
+        items = [r for r in results if r.get("title")]
+        if sent:
+            msg = f"Cancelled — {sent.get('done', len(items))} of {sent.get('total', '?')} video(s) transcribed"
+        else:
+            msg = f"Transcribed {len(items)} video(s)"
+        spk = [r for r in items if r.get("speakers")]
         if spk:
             msg += " · speakers: " + "; ".join(
                 f"{r['title'][:28]} = {', '.join(s['label'] + ' ' + str(s['share']) + '%' for s in r['speakers'])}"
@@ -599,18 +792,19 @@ class VideosPage(QWidget):
             return
         st = br.tr_settings()
         dev = br.settings()["diar_device"]
-        if br.settings()["confirm_retranscribe"]:
-            if QMessageBox.question(
-                    self, "Add speaker labels?",
-                    f"Label “{v['title'][:60]}” with speakers?\n\n"
-                    "Who spoke when is detected with pyannote and aligned to the existing Whisper words — "
-                    "no re-transcription.\n"
-                    f"Speaker-labels device: {dev}  ·  Whisper model of the words: {st['model']}\n\n"
-                    "The plain transcript is rewritten as speaker-labelled paragraphs and kept once as "
-                    "<name>.orig.txt.") != QMessageBox.Yes:
-                return
-        self.win.run_task(f"Adding speaker labels: {v['title'][:40]}", br.diarize_video,
-                          self._speakers_done, v, st["model"], st["device"],
+        detail = (f"Label “{v['title'][:70]}” with speakers?\n\n"
+                  "Who spoke when is detected with pyannote and aligned to the existing Whisper words — "
+                  "no re-transcription.\n"
+                  f"Speaker-labels device: {dev}  ·  Whisper model of the words: {st['model']}\n\n"
+                  "The plain transcript is rewritten as speaker-labelled paragraphs and kept once as "
+                  "<name>.orig.txt.")
+        count = self._ask_speaker_count("Add speaker labels", detail)
+        if count is None:
+            return
+        br.clear_transcription_cancel()
+        self.btn_stop_tr.setEnabled(True)
+        self.win.run_task(f"Adding speaker labels: {v['title'][:40]}", br.add_speaker_labels,
+                          self._speakers_done, v, st["model"], st["device"], count,
                           on_progress=self._diar_progress)
 
     def _diar_progress(self, d: dict):
@@ -622,6 +816,7 @@ class VideosPage(QWidget):
         self.win.status_msg(" · ".join(p for p in parts if p))
 
     def _speakers_done(self, meta):
+        self.btn_stop_tr.setEnabled(False)
         sp = meta.get("speakers") or []
         msg = (f"Speaker labels added — {meta.get('speaker_count', len(sp))} speaker(s): "
                + ", ".join(f"{s['label']} {s['share']}%" for s in sp[:8]))

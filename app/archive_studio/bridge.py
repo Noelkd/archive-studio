@@ -9,6 +9,7 @@ Transcripts/ folder) or a single video file. Nothing is hard-coded to one projec
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import functools
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 
@@ -112,11 +114,13 @@ core.get_model = _get_model  # lets the UI switch model/device without a restart
 
 # Transcription settings (edited in Settings -> Transcription settings, stored in config.json)
 TR_MODELS = ["medium", "small.en", "large-v3", "large-v2", "base.en", "tiny.en"]
-TR_DEVICES = ["cuda", "cpu"]
+TR_DEVICES = ["auto", "cuda", "cpu"]
 TR_MODES = [("Text only", "text"), ("Text + speaker labels", "speakers")]
 
 
 DIAR_DEVICES = ["auto", "cuda", "cpu"]
+SPEAKER_COUNTS = [("auto", "Auto (let pyannote decide)"), (1, "1 speaker"), (2, "2 speakers"),
+                  (3, "3 speakers"), ("4+", "4 or more speakers — less accurate")]
 DL_QUALITIES = ["1080", "720", "480", "best"]
 TREAT_CHOICES = [("Auto (pick by orientation)", "auto"),
                  ("A — full frame", "A"), ("B — blur-fill", "B"), ("C — audio over card", "C")]
@@ -126,8 +130,9 @@ CARD_STYLES = ["Title card", "Quote beat", "What follows tile"]
 # every user preference lives here; Settings dialog edits these, stored in config.json
 SETTINGS_DEFAULTS = {
     # transcription
-    "whisper_model": "medium", "whisper_device": "cuda", "transcribe_mode": "speakers",
+    "whisper_model": "medium", "whisper_device": "auto", "transcribe_mode": "speakers",
     "whisper_lang": "", "whisper_prompt": "", "diar_device": "auto",
+    "keep_speakers": True, "corrections": [],
     # import & download
     "dl_quality": "1080", "dl_max": 0, "dl_playlist": True, "dl_subs": True, "auto_transcribe": False,
     # editing defaults
@@ -143,9 +148,14 @@ SETTINGS_DEFAULTS = {
 }
 
 
+_OVERRIDE: dict = {}
+
+
 def settings() -> dict:
-    """All user settings with defaults + type/choice coercion."""
+    """All user settings with defaults + type/choice coercion (plus a temporary job override)."""
     cfg = load_config()
+    if _OVERRIDE:
+        cfg = {**cfg, **_OVERRIDE}
     out: dict = {}
     for k, dv in SETTINGS_DEFAULTS.items():
         v = cfg.get(k, dv)
@@ -156,6 +166,8 @@ def settings() -> dict:
                 v = int(v)
             elif isinstance(dv, float):
                 v = float(v)
+            elif isinstance(dv, list):
+                v = list(v) if isinstance(v, (list, tuple)) else list(dv)
             elif isinstance(dv, str):
                 v = "" if v is None else str(v)
         except (TypeError, ValueError):
@@ -164,7 +176,7 @@ def settings() -> dict:
     if out["whisper_model"] not in TR_MODELS:
         out["whisper_model"] = "medium"
     if out["whisper_device"] not in TR_DEVICES:
-        out["whisper_device"] = "cuda"
+        out["whisper_device"] = "auto"
     if out["transcribe_mode"] not in ("text", "speakers"):
         out["transcribe_mode"] = "speakers"
     if out["diar_device"] not in DIAR_DEVICES:
@@ -177,7 +189,21 @@ def settings() -> dict:
         out["whisper_lang"] = ""
     if not (0 <= out["card_style"] <= 2):
         out["card_style"] = 0
+    out["corrections"] = [[str(p[0]), str(p[1])] for p in out["corrections"]
+                          if isinstance(p, (list, tuple)) and len(p) == 2 and str(p[0]).strip()]
     return out
+
+
+@contextlib.contextmanager
+def settings_override(updates: dict):
+    """Temporarily override settings for one job (in memory only - config.json is untouched)."""
+    global _OVERRIDE
+    prev = _OVERRIDE
+    _OVERRIDE = {**(prev or {}), **updates}
+    try:
+        yield
+    finally:
+        _OVERRIDE = prev
 
 
 def save_settings(updates: dict):
@@ -194,6 +220,9 @@ def save_settings(updates: dict):
                 v = int(v)
             elif isinstance(dv, float):
                 v = float(v)
+            elif isinstance(dv, list):
+                v = [list(x) if isinstance(x, (list, tuple)) else x for x in v] \
+                    if isinstance(v, (list, tuple)) else list(dv)
             elif isinstance(dv, str):
                 v = "" if v is None else str(v)
         except (TypeError, ValueError):
@@ -228,6 +257,151 @@ def resolve_treatment(treatment: str | None = None, probe_info: dict | None = No
         pr = probe_info or {}
         t = "B" if (pr.get("h") or 0) > (pr.get("w") or 0) else "A"
     return t if t in ("A", "B", "C") else "A"
+
+
+_CUDA_INFO: dict | None = None
+
+
+def cuda_info() -> dict:
+    """{'available', 'name', 'error'} — cached; imports torch once."""
+    global _CUDA_INFO
+    if _CUDA_INFO is None:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                _CUDA_INFO = {"available": True, "name": torch.cuda.get_device_name(0), "error": None}
+            else:
+                _CUDA_INFO = {"available": False, "name": None, "error": "no CUDA device found"}
+        except Exception as e:  # noqa: BLE001
+            _CUDA_INFO = {"available": False, "name": None, "error": str(e)}
+    return _CUDA_INFO
+
+
+def resolve_device(device: str | None) -> str:
+    """'auto' -> cuda when usable, else cpu. An explicit 'cuda' falls back to cpu if unavailable."""
+    d = (device or "auto").lower()
+    if d == "cpu":
+        return "cpu"
+    return "cuda" if cuda_info()["available"] else "cpu"
+
+
+# --- word / name corrections --------------------------------------------------------------
+def corrections() -> list[tuple[str, str]]:
+    """User find → replace pairs applied to transcripts (timings unchanged)."""
+    return [(a, b) for a, b in settings()["corrections"] if a]
+
+
+def apply_corrections(text: str) -> str:
+    for a, b in corrections():
+        if a:
+            text = re.sub(re.escape(a), lambda _m, to=b: to, text)
+    return text
+
+
+def _effective_prompt() -> str:
+    """Whisper initial prompt: the Prompt setting + correction targets as vocabulary hints."""
+    p = settings()["whisper_prompt"].strip()
+    terms: list[str] = []
+    for _a, b in corrections():
+        b = (b or "").strip()
+        if b and b not in terms and b.lower() not in p.lower():
+            terms.append(b)
+    return (p + " " + ", ".join(terms)).strip()
+
+
+# --- Whisper model cache ------------------------------------------------------------------
+MODEL_APPROX_MB = {"tiny.en": 75, "base.en": 145, "small.en": 480, "medium": 1530,
+                   "large-v2": 3090, "large-v3": 3090}
+
+
+def _hf_cache_dir() -> str:
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+        return HF_HUB_CACHE
+    except Exception:  # noqa: BLE001
+        return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+
+
+def model_cache_info() -> dict:
+    """Per-model local cache status + sizes, plus free disk space where models are stored."""
+    cache = _hf_cache_dir()
+    models, used = [], 0
+    for name in TR_MODELS:
+        repo = os.path.join(cache, "models--Systran--faster-whisper-" + name)
+        size, ok = 0, False
+        if os.path.isdir(repo):
+            for root, _dirs, files in os.walk(repo):
+                for f in files:
+                    p = os.path.join(root, f)
+                    try:
+                        size += os.path.getsize(p)
+                    except OSError:
+                        pass
+                    if f.endswith(".bin") and "snapshots" in root:
+                        ok = True
+            if ok:
+                used += size
+        models.append({"name": name, "downloaded": ok, "bytes": size if ok else 0,
+                       "approx_mb": MODEL_APPROX_MB.get(name, 0)})
+    free = total = None
+    try:
+        os.makedirs(cache, exist_ok=True)
+        du = shutil.disk_usage(cache)
+        free, total = du.free, du.total
+    except OSError:
+        pass
+    return {"cache_dir": cache, "models": models, "used_bytes": used,
+            "disk_free": free, "disk_total": total}
+
+
+def download_model(name: str, log=None) -> dict:
+    """Fetch a faster-whisper model into the local cache (needs internet)."""
+    log = log or (lambda s: None)
+    if name not in TR_MODELS:
+        raise ValueError("Unknown Whisper model: " + str(name))
+    log(f"Downloading Whisper model {name} …")
+    from faster_whisper.utils import download_model as _dl
+    path = _dl(name)
+    log(f"Model {name} ready: {path}")
+    inf = next(m for m in model_cache_info()["models"] if m["name"] == name)
+    return {"name": name, "path": path, "bytes": inf["bytes"]}
+
+
+# --- cancelling a transcription / diarization batch ---------------------------------------
+class Cancelled(Exception):
+    """Raised inside a batch job when the user pressed Stop."""
+
+
+_CANCEL = threading.Event()
+
+
+def cancel_transcription():
+    _CANCEL.set()
+
+
+def transcription_cancelled() -> bool:
+    return _CANCEL.is_set()
+
+
+def clear_transcription_cancel():
+    _CANCEL.clear()
+
+
+def _diar_kwargs(num_speakers) -> tuple[dict, object]:
+    """Turn a SPEAKER_COUNTS choice into pyannote kwargs: auto | 1 | 2 | 3 | '4+' (min 4)."""
+    nsp = num_speakers
+    if isinstance(nsp, str):
+        s = nsp.strip().lower()
+        if s in ("", "auto", "none"):
+            return {}, "auto"
+        if s.startswith("4"):
+            return {"min_speakers": 4}, "4+"
+        nsp = int(s) if s.isdigit() else None
+    if isinstance(nsp, int) and nsp >= 1:
+        if nsp >= 4:
+            return {"min_speakers": 4}, "4+"
+        return {"num_speakers": nsp}, nsp
+    return {}, "auto"
 
 
 def load_config() -> dict:
@@ -616,7 +790,7 @@ def _write_transcript_from_words(v: dict, words: list[dict]) -> str:
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, os.path.splitext(os.path.basename(v["mp4"]))[0] + ".txt")
     text = "".join(w["w"] for w in words).strip()
-    text = re.sub(r"\s+", " ", text)
+    text = apply_corrections(re.sub(r"\s+", " ", text))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text + "\n")
     v["txt"] = path
@@ -632,11 +806,16 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
     write the transcript directly, so no speaker-less copy is ever created (or backed up).
     force=True ignores the cached Whisper words and the existing transcript (which is backed up
     once as <name>.orig.txt) and redoes the ASR with the current settings.
+    With keep_speakers on, a video that already has speaker labels keeps them: the saved speaker
+    turns are re-aligned to the new words instead of writing a plain transcript.
     """
     log = log or (lambda s: None)
+    if _CANCEL.is_set():
+        raise Cancelled("stopped")
+    device = resolve_device(device)
     st = settings()
     lang = st["whisper_lang"]
-    prompt = st["whisper_prompt"]
+    prompt = _effective_prompt()                 # Prompt setting + correction targets as vocabulary
     tag = slug(v["title"], 48)
     stem = _full_cache_name(tag)
     cache = os.path.join(ASR_DIR, stem + ".json")
@@ -652,12 +831,29 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
         except OSError:
             pass
         write_json(cache, words)
-    asr = {"model": model, "language": lang, "prompt": prompt, "speakers": False}
+    corr = [list(p) for p in corrections()]
+    asr = {"model": model, "language": lang, "prompt": st["whisper_prompt"],
+           "corrections": corr, "speakers": False}
     if write_txt and (force or not v.get("txt") or not os.path.exists(v["txt"])):
+        sp = speaker_summary(v)
+        if sp and sp.get("turns") and st["keep_speakers"]:
+            # keep the existing speaker labels: re-align the saved turns to the (new) words
+            dur = float((v.get("probe") or {}).get("dur") or 0.0) or (words[-1]["e"] if words else 0.0)
+            meta, segs, nsegs = _label_with_turns(v, words, sp["turns"], dur, model,
+                                                  num_speakers=sp.get("num_speakers"), log=log)
+            log(f"Transcript written with speaker labels kept ({len(meta['speakers'])} speaker(s), "
+                f"{nsegs} paragraphs).")
+            return words
         if force and v.get("txt") and os.path.exists(v["txt"]):
             bak = os.path.splitext(v["txt"])[0] + ".orig.txt"
             if not os.path.exists(bak):
                 shutil.copy2(v["txt"], bak)                    # keep the previous transcript once
+        if force and sp:
+            try:
+                os.remove(_speakers_path(v))                   # labels dropped (keep_speakers is off)
+                log("Existing speaker labels removed (keep speaker labels is off in Settings → Transcription).")
+            except OSError:
+                pass
         p = _write_transcript_from_words(v, words)
         save_segments(v, _paragraphs_from_words(words), asr=asr)   # timings + which settings made it
         log(f"Transcript written: {p}")
@@ -680,6 +876,7 @@ def locate_phrase(phrase: str, hint: str | None = None, model: str = "medium",
                   device: str = "cuda", log=None) -> list[dict]:
     """Transcript match -> word-accurate locate. Falls back to full ASR when no transcript exists."""
     log = log or (lambda s: None)
+    device = resolve_device(device)
     hits = core.find_in_transcript(phrase) if video_list() else []
     if hint:
         h = hint.lower()
@@ -811,6 +1008,7 @@ def cut_phrase_clip(phrase: str, name: str, hint: str | None = None, treatment: 
         candidates = locate_phrase(phrase, hint, model, device, log)
     if not candidates:
         raise RuntimeError(f"No match for “{phrase}”" + (f" in videos matching “{hint}”" if hint else ""))
+    device = resolve_device(device)
     r = candidates[chosen]
     if treatment in (None, "auto"):
         treatment = resolve_treatment(None, probe(r["mp4"]))
@@ -887,6 +1085,7 @@ def _cut_audio_over_card(r: dict, out: str, phrase: str, log=None) -> str:
 
 
 def verify_clip(name_or_path: str, phrase: str, device: str = "cuda") -> dict:
+    device = resolve_device(device)
     path = name_or_path if os.path.isabs(name_or_path) else clip_path(name_or_path)
     res = core.verify(path, phrase, device)
     j = read_json(_sidecar(path))
@@ -1702,6 +1901,9 @@ def transcript_stale(v: dict) -> tuple[bool, str]:
     # on demand ("Add speaker labels") while Settings say text-only are fine — they are a superset.
     if s["transcribe_mode"] == "speakers" and not bool(meta.get("speakers")):
         diffs.append("speaker labels missing")
+    if "corrections" in meta and [[str(a), str(b)] for a, b in corrections()] != [
+            [str(p[0]), str(p[1])] for p in (meta.get("corrections") or [])]:
+        diffs.append("corrections changed")
     if not diffs:
         return False, ""
     return True, ", ".join(diffs)
@@ -1710,7 +1912,7 @@ def transcript_stale(v: dict) -> tuple[bool, str]:
 def _full_cache_name(tag: str) -> str:
     """Cache file stem for full-audio words; default English/no-prompt keeps the historical name."""
     s = settings()
-    lang, prompt = s["whisper_lang"], s["whisper_prompt"]
+    lang, prompt = s["whisper_lang"], _effective_prompt()
     suff = "" if (lang in ("", "en") and not prompt) else "_" + slug(f"{lang or 'auto'}_{prompt[:24]}", 20)
     return f"{tag}__full{suff}"
 
@@ -1743,86 +1945,68 @@ def _paragraphs_from_words(words: list[dict], gap: float = 1.0, max_len: float =
 
 def _word_text(ws: list[dict]) -> str:
     txt = "".join(w["w"] for w in ws)
-    return re.sub(r"\s+", " ", txt).strip()
+    return apply_corrections(re.sub(r"\s+", " ", txt).strip())
 
 
-def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None, progress=None,
-                  force: bool = False) -> dict:
-    """Who spoke when: pyannote diarization aligned to Whisper word timestamps.
+def add_speaker_labels(v: dict, model: str = "medium", device: str = "cuda", num_speakers=None,
+                       log=None, progress=None) -> dict:
+    """Diarize an existing transcript using the cached Whisper words (Add speaker labels; no ASR run)."""
+    return diarize_video(v, model, device, log=log, progress=progress, force=False, num_speakers=num_speakers)
 
-    Writes build/studio/speakers/<tag>.json (turns, per-speaker talk time, paragraph segments)
-    and rewrites the transcript as speaker-labelled paragraphs ("SPEAKER_1: ...").
-    force=True ignores the cached Whisper words (re-runs the ASR with the current settings).
+
+def _write_labelled_transcript(v: dict, body: str) -> str:
+    td = _transcript_dirs(ROOT)
+    out_dir = td[0] if td else os.path.join(ROOT, "Transcripts")
+    os.makedirs(out_dir, exist_ok=True)
+    tpath = os.path.join(out_dir, os.path.splitext(os.path.basename(v["mp4"]))[0] + ".txt")
+    if os.path.exists(tpath):
+        bak = os.path.splitext(tpath)[0] + ".orig.txt"
+        if not os.path.exists(bak):
+            shutil.copy2(tpath, bak)
+    with open(tpath, "w", encoding="utf-8") as fh:
+        fh.write(body + "\n")
+    v["txt"] = tpath
+    v["has_transcript"] = True
+    return tpath
+
+
+def _label_with_turns(v: dict, words: list[dict], turns: list[dict], dur: float, model: str,
+                      num_speakers=None, log=None) -> tuple[dict, list[dict], int]:
+    """Align Whisper words to speaker turns and write the speaker sidecar + labelled transcript.
+
+    Used by diarize_video (fresh pyannote turns) and by transcribe_video when keep_speakers is on
+    (existing saved turns re-aligned to freshly transcribed words - no pyannote run). Turns that
+    already carry a "speaker" label keep it; raw pyannote labels are numbered SPEAKER_1, 2, ...
     """
     log = log or (lambda s: None)
-    progress = progress or (lambda d: None)
-    ok, st = diarization_status()
-    if not ok:
-        raise RuntimeError("Speaker detection needs pyannote.audio + torch in this venv (" + st + ")")
-    import numpy as np
-    import torch
-    import soundfile as sf
-
-    # word-level text (cached full ASR; transcribe if this video has never been done)
-    tag = slug(v["title"], 48)
-    words = None
-    if not force:
-        cache = os.path.join(ASR_DIR, _full_cache_name(tag) + ".json")
-        words = read_json(cache) if os.path.exists(cache) else None
-    if not words:
-        # no plain transcript: the speaker-labelled one is written below in a single pass
-        words = transcribe_video(v, model, device, log, write_txt=False, force=force)
-    dur = float((v.get("probe") or {}).get("dur") or 0.0) or float(words[-1]["e"])
-
-    log(f"Detecting speakers in “{v['title'][:60]}” ({fmt_time(dur)}) …")
-    progress({"pct": 5, "file": v["title"], "speed": "loading diarization model", "eta": ""})
-    dd = settings()["diar_device"]
-    pipe = _diar_pipeline(dd if dd in ("cuda", "cpu") else ("cuda" if torch.cuda.is_available() else "cpu"))
-
-    progress({"pct": 15, "file": v["title"], "speed": "diarizing", "eta": ""})
-    wav = os.path.join(WAV_DIR, f"_{tag}_diar.wav")
-    core._extract(v["mp4"], wav)
-    a, sr = sf.read(wav, dtype="float32", always_2d=True)
-    try:
-        os.remove(wav)
-    except OSError:
-        pass
-    mono = np.ascontiguousarray(a.mean(axis=1), dtype=np.float32)
-    t_start = time.time()
-    with torch.inference_mode():
-        out = pipe({"waveform": torch.from_numpy(mono).reshape(1, -1), "sample_rate": sr})
-    elapsed = time.time() - t_start
-    ann = getattr(out, "exclusive_speaker_diarization", None)
-    if ann is None:
-        ann = getattr(out, "speaker_diarization", out)
-
-    turns = []
-    try:
-        iterator = list(ann)
-    except TypeError:
-        iterator = [(seg, lab) for seg, _, lab in ann.itertracks(yield_label=True)]
-    for item in iterator:
-        seg, lab = item[0], item[-1]
-        turns.append({"start": round(float(seg.start), 2), "end": round(float(seg.end), 2),
-                      "raw": str(lab)})
-    if not turns:
-        raise RuntimeError("No speech turns found in this file.")
+    turns = [dict(t) for t in turns]           # do not mutate the caller's list
+    if all(t.get("speaker") for t in turns):
+        labels: list[str] = []
+        raw_of: dict[str, str] = {}
+        for t in turns:
+            lab = t["speaker"]
+            if lab not in labels:
+                labels.append(lab)
+                raw_of[lab] = t.get("raw", lab)
+    else:
+        order: list[str] = []
+        for t in turns:
+            r = t.get("raw") or t.get("speaker")
+            t["raw"] = r
+            if r not in order:
+                order.append(r)
+        mapping = {r: f"SPEAKER_{i + 1}" for i, r in enumerate(order)}
+        for t in turns:
+            t["speaker"] = mapping[t["raw"]]
+        labels = [mapping[r] for r in order]
+        raw_of = {mapping[r]: r for r in order}
     turns.sort(key=lambda t: t["start"])
 
-    # rename speakers by first appearance: SPEAKER_1, SPEAKER_2, ...
-    order: list[str] = []
-    for t in turns:
-        if t["raw"] not in order:
-            order.append(t["raw"])
-    mapping = {raw: f"SPEAKER_{i + 1}" for i, raw in enumerate(order)}
-    for t in turns:
-        t["speaker"] = mapping[t["raw"]]
-
     # assign each Whisper word to the diarization turn it overlaps most
-    def best_turn(s: float, e: float) -> int:
+    def best_turn(s_: float, e_: float) -> int:
         best, bi = 0.0, -1
         for i, t in enumerate(turns):
-            ov = min(e, t["end"]) - max(s, t["start"])
+            ov = min(e_, t["end"]) - max(s_, t["start"])
             if ov > best:
                 best, bi = ov, i
         return bi
@@ -1848,44 +2032,116 @@ def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None
                      "end": round(cur[-1]["e"], 2), "text": _word_text(cur)})
     segs = [s_ for s_ in segs if s_["text"]]
 
-    talk = {mapping[raw]: 0.0 for raw in order}
+    talk = {lab: 0.0 for lab in labels}
     for t in turns:
-        talk[t["speaker"]] += max(0.0, t["end"] - t["start"])
+        talk[t["speaker"]] = talk.get(t["speaker"], 0.0) + max(0.0, t["end"] - t["start"])
     total_talk = sum(talk.values()) or 1.0
-    words_per = {spk: 0 for spk in talk}
+    words_per = {lab: 0 for lab in labels}
     for w in tagged:
         words_per[w["spk"]] = words_per.get(w["spk"], 0) + 1
-    speakers = [{"label": spk, "raw": raw, "talk": round(talk[spk], 1),
-                 "share": round(100.0 * talk[spk] / total_talk, 1), "words": words_per.get(spk, 0)}
-                for spk, raw in zip([mapping[r] for r in order], order)]
+    speakers = [{"label": lab, "raw": raw_of.get(lab, lab), "talk": round(talk.get(lab, 0.0), 1),
+                 "share": round(100.0 * talk.get(lab, 0.0) / total_talk, 1),
+                 "words": words_per.get(lab, 0)} for lab in labels]
 
-    # speaker-labelled transcript
     body = "\n\n".join(f"{s_['speaker']}: {s_['text']}" for s_ in segs)
-    td = _transcript_dirs(ROOT)
-    out_dir = td[0] if td else os.path.join(ROOT, "Transcripts")
-    os.makedirs(out_dir, exist_ok=True)
-    tpath = os.path.join(out_dir, os.path.splitext(os.path.basename(v["mp4"]))[0] + ".txt")
-    if os.path.exists(tpath):
-        bak = os.path.splitext(tpath)[0] + ".orig.txt"
-        if not os.path.exists(bak):
-            shutil.copy2(tpath, bak)
-    with open(tpath, "w", encoding="utf-8") as fh:
-        fh.write(body + "\n")
-    v["txt"] = tpath
-    v["has_transcript"] = True
+    tpath = _write_labelled_transcript(v, body)
 
     meta = {"title": v["title"], "mp4": v["mp4"], "model": DIAR_MODEL,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "dur": round(dur, 1),
             "speaker_count": len(speakers), "speakers": speakers,
             "turns": turns, "segments": segs, "transcript": tpath}
+    if num_speakers not in (None, "auto"):
+        meta["num_speakers"] = num_speakers
     write_json(_speakers_path(v), meta)
     _s = settings()
     save_segments(v, segs, asr={"model": model, "language": _s["whisper_lang"],
-                                "prompt": _s["whisper_prompt"], "speakers": True})   # timings + settings used
+                                "prompt": _s["whisper_prompt"], "speakers": True,
+                                "corrections": [list(p_) for p_ in corrections()]})
+    return meta, segs, len(segs)
+
+
+def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None, progress=None,
+                  force: bool = False, num_speakers=None) -> dict:
+    """Who spoke when: pyannote diarization aligned to Whisper word timestamps.
+
+    Writes build/studio/speakers/<tag>.json (turns, per-speaker talk time, paragraph segments)
+    and rewrites the transcript as speaker-labelled paragraphs ("SPEAKER_1: ...").
+    force=True ignores the cached Whisper words (re-runs the ASR with the current settings).
+    num_speakers: None/'auto' (pyannote decides), an int 1..3, or '4+' (min_speakers=4 hint).
+    """
+    log = log or (lambda s: None)
+    progress = progress or (lambda d: None)
+    if _CANCEL.is_set():
+        raise Cancelled("stopped")
+    ok, st = diarization_status()
+    if not ok:
+        raise RuntimeError("Speaker detection needs pyannote.audio + torch in this venv (" + st + ")")
+    import numpy as np
+    import torch
+    import soundfile as sf
+
+    device = resolve_device(device)
+    # word-level text (cached full ASR; transcribe if this video has never been done)
+    tag = slug(v["title"], 48)
+    words = None
+    if not force:
+        cache = os.path.join(ASR_DIR, _full_cache_name(tag) + ".json")
+        words = read_json(cache) if os.path.exists(cache) else None
+    if not words:
+        # no plain transcript: the speaker-labelled one is written below in a single pass
+        words = transcribe_video(v, model, device, log, write_txt=False, force=force)
+    dur = float((v.get("probe") or {}).get("dur") or 0.0) or float(words[-1]["e"])
+
+    log(f"Detecting speakers in “{v['title'][:60]}” ({fmt_time(dur)}) …")
+    progress({"pct": 5, "file": v["title"], "speed": "loading diarization model", "eta": ""})
+    dd = settings()["diar_device"]
+    pipe = _diar_pipeline(dd if dd in ("cuda", "cpu") else ("cuda" if torch.cuda.is_available() else "cpu"))
+
+    progress({"pct": 15, "file": v["title"], "speed": "diarizing", "eta": ""})
+    wav = os.path.join(WAV_DIR, f"_{tag}_diar.wav")
+    core._extract(v["mp4"], wav)
+    a, sr = sf.read(wav, dtype="float32", always_2d=True)
+    try:
+        os.remove(wav)
+    except OSError:
+        pass
+    if _CANCEL.is_set():
+        raise Cancelled("stopped")
+    mono = np.ascontiguousarray(a.mean(axis=1), dtype=np.float32)
+    kw, nsp_label = _diar_kwargs(num_speakers)
+    if nsp_label != "auto":
+        log(f"Speaker count hint: {nsp_label}" + ("  (4+: estimate only, check the labels)"
+                                                 if nsp_label == "4+" else ""))
+    t_start = time.time()
+    with torch.inference_mode():
+        out = pipe({"waveform": torch.from_numpy(mono).reshape(1, -1), "sample_rate": sr}, **kw)
+    elapsed = time.time() - t_start
+    ann = getattr(out, "exclusive_speaker_diarization", None)
+    if ann is None:
+        ann = getattr(out, "speaker_diarization", out)
+
+    turns = []
+    try:
+        iterator = list(ann)
+    except TypeError:
+        iterator = [(seg, lab) for seg, _, lab in ann.itertracks(yield_label=True)]
+    for item in iterator:
+        seg, lab = item[0], item[-1]
+        turns.append({"start": round(float(seg.start), 2), "end": round(float(seg.end), 2),
+                      "raw": str(lab)})
+    if not turns:
+        raise RuntimeError("No speech turns found in this file.")
+    turns.sort(key=lambda t: t["start"])
+
+    meta, segs, nsegs = _label_with_turns(v, words, turns, dur, model, num_speakers=nsp_label, log=log)
+    speakers = meta["speakers"]
+    meta["elapsed"] = round(elapsed, 1)
+    if nsp_label != "auto":
+        meta["num_speakers"] = nsp_label
+        write_json(_speakers_path(v), meta)
     progress({"pct": 100, "file": v["title"], "speed": "", "eta": ""})
     log(f"Speakers: {len(speakers)} — " + ", ".join(f"{s_['label']} {s_['share']}%" for s_ in speakers)
-        + f"  ({len(segs)} paragraphs, diarized in {elapsed:.0f}s)")
-    meta["elapsed"] = round(elapsed, 1)
+        + f"  ({nsegs} paragraphs, diarized in {elapsed:.0f}s)")
     return meta
 
 
@@ -1955,26 +2211,62 @@ def rename_speakers(v: dict, mapping: dict, log=None) -> dict:
 
 
 def transcribe_many(videos: list[dict], model: str = "medium", device: str = "cuda",
-                    speakers: bool = True, log=None, progress=None, force: bool = False) -> list[dict]:
+                    speakers: bool = True, log=None, progress=None, force: bool = False,
+                    num_speakers=None) -> list[dict]:
     """Transcribe (and optionally diarize) a list of videos one after another.
 
     force=True (Re-transcribe): ignore cached ASR words and existing transcripts and redo the
     work with the current settings; existing transcripts are backed up once as <name>.orig.txt.
+    num_speakers: per-run speaker-count hint for pyannote (None/'auto', 1..3, '4+').
+    Cancel with cancel_transcription(): stops after the current video (a {"cancelled": True}
+    sentinel is appended to the returned list).
     """
     log = log or (lambda s: None)
     progress = progress or (lambda d: None)
-    results = []
+    clear_transcription_cancel()
+    model_device = resolve_device(device)
+    results: list[dict] = []
     n = len(videos)
+    cancelled = False
     for i, v in enumerate(videos):
+        if _CANCEL.is_set():
+            cancelled = True
+            log(f"Cancelled before video {i + 1} of {n}.")
+            break
         progress({"index": i + 1, "total": n, "title": v["title"]})
         log(f"[{i + 1}/{n}] {v['title'][:70]}" + ("  (re-transcribe)" if force else ""))
-        # with speakers on, never write a speaker-less transcript first: diarize_video writes the
-        # labelled one directly (and only backs up a transcript that already existed)
-        words = transcribe_video(v, model, device, log, write_txt=not speakers, force=force)
-        res = {"title": v["title"], "mp4": v["mp4"], "words": len(words), "speakers": None}
-        if speakers:
-            res["speakers"] = diarize_video(v, model, device, log, force=force)["speakers"]
+        try:
+            # with speakers on, never write a speaker-less transcript first: diarize_video writes
+            # the labelled one directly (and only backs up a transcript that already existed)
+            words = transcribe_video(v, model, model_device, log, write_txt=not speakers, force=force)
+            res = {"title": v["title"], "mp4": v["mp4"], "words": len(words), "speakers": None}
+            if speakers:
+                # force=False here: transcribe_video above already refreshed the word cache
+                res["speakers"] = diarize_video(v, model, model_device, log, force=False,
+                                                num_speakers=num_speakers)["speakers"]
+        except Cancelled:
+            cancelled = True
+            log(f"Cancelled during “{v['title'][:50]}”.")
+            break
         results.append(res)
-    log(f"Batch finished: {n} video(s) — {sum(r['words'] for r in results)} words"
-        + (f", speakers in {sum(1 for r in results if r.get('speakers'))}/{n}" if speakers else ""))
+    done = len(results)
+    if cancelled:
+        results.append({"cancelled": True, "done": done, "total": n})
+        log(f"Cancelled — {done} of {n} video(s) finished.")
+    else:
+        log(f"Batch finished: {n} video(s) — {sum(r['words'] for r in results)} words"
+            + (f", speakers in {sum(1 for r in results if r.get('speakers'))}/{n}" if speakers else ""))
+    clear_transcription_cancel()          # never leave the Stop flag set for the next job
     return results
+
+
+def transcribe_with_options(videos: list[dict], overrides: dict, speakers: bool = True,
+                            num_speakers=None, force: bool = True, log=None,
+                            progress=None) -> list[dict]:
+    """One-off transcription with option overrides (Transcribe with…); global Settings untouched."""
+    ov = {k: overrides[k] for k in ("whisper_model", "whisper_device", "whisper_lang", "whisper_prompt")
+          if k in overrides}
+    with settings_override(ov):
+        s = settings()
+        return transcribe_many(videos, s["whisper_model"], s["whisper_device"], speakers, log, progress,
+                               force, num_speakers)

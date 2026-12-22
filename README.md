@@ -120,13 +120,21 @@ Not in git: `venv/`, `ffmpeg/ffmpeg*`, `build/`, caches, local settings — setu
 - ffmpeg is looked up in `ffmpeg/` next to the app, then `<archive>/tools/ffmpeg/`, then `PATH`.
 - Every preference lives in **Settings → Settings…** (Ctrl+,), stored in the config file; the
   pages keep only their fields and action buttons. Tabs:
-  **Transcription** (Whisper model, device, language, prompt, speaker-label mode + device,
-  Hugging Face sign-in check) · **Import & Download** (quality, limit, playlist, subtitles,
-  auto-transcribe) · **Editing defaults** (treatment auto/A/B/C, rotate 180°, add to timeline,
-  verify clips) · **Title Cards** (default style, duration) · **Timeline & Export** (loudness
-  pass + target LUFS, SRT, re-encode, target runtime, default output name) ·
-  **Behaviour & Paths** (reopen last archive, overwrite/re-transcribe prompts, task log,
-  keep `.vtt` files, new-archive location, ffmpeg executable). Defaults: `medium` on `cuda`,
-  speaker labels on, 1080p downloads, −14 LUFS, 20-minute target.
+  **Transcription** (Whisper model, device `auto`/`cuda`/`cpu` with a live CUDA status line,
+  language, prompt, speaker-label mode + device, keep-speaker-labels on re-transcribe,
+  Corrections & vocabulary find→replace list, Whisper models on this PC with cache status /
+  size / download / free-space line, Hugging Face sign-in check) · **Import & Download**
+  (quality, limit, playlist, subtitles, auto-transcribe) · **Editing defaults** (treatment
+  auto/A/B/C, rotate 180°, add to timeline, verify clips) · **Title Cards** (default style,
+  duration) · **Timeline & Export** (loudness pass + target LUFS, SRT, re-encode, target
+  runtime, default output name) · **Behaviour & Paths** (reopen last archive,
+  overwrite/re-transcribe prompts, task log, keep `.vtt` files, new-archive location, ffmpeg
+  executable). Defaults: `medium` on `auto`, speaker labels on, 1080p downloads, −14 LUFS,
+  20-minute target.
+- Transcription extras on Videos & Transcripts: **Transcribe with…** (one-off model / device /
+  language / prompt / speaker labels + count for the selected rows, Settings untouched),
+  per-video **speaker count** (Auto / 1 / 2 / 3 / 4+ — 4+ is only a hint and less accurate),
+  **Stop** to cancel a running transcription / labelling after the current step, and
+  **Add speaker labels** on any plain transcript (cached words, no re-transcription).
 - CI runs the smoke test on Linux (offscreen GUI, card rendering with fallback fonts, cuts,
   assembly) as well as compile/import checks.
