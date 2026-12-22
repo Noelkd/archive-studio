@@ -55,14 +55,20 @@ fi
 ok "Python: $PY ($("$PY" --version 2>&1))"
 
 # ---------------------------------------------------------------- 2. venv + core packages
-if [ ! -x "venv/bin/python" ]; then
+if [ -x "venv/bin/python" ] && "$ROOT/venv/bin/python" -m pip --version >/dev/null 2>&1; then
+    ok "venv already exists - reusing it"
+else
+    rm -rf venv
     echo "Creating venv ..."
     if ! "$PY" -m venv venv; then
-        echo >&2 "Could not create the venv. On Debian/Ubuntu install the venv module: sudo apt install python3-venv"
+        VER="$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo 3)"
+        echo >&2 "Could not create the venv (the 'venv' module / ensurepip is missing)."
+        echo >&2 "  Debian/Ubuntu : sudo apt install python3-venv python3.${VER}-venv"
+        echo >&2 "  Fedora        : sudo dnf install python3-pip"
+        echo >&2 "  Arch          : sudo pacman -S python-pip"
+        rm -rf venv
         exit 1
     fi
-else
-    ok "venv already exists - reusing it"
 fi
 VPY="$ROOT/venv/bin/python"
 "$VPY" -m pip install --upgrade pip --quiet
