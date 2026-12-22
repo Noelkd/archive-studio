@@ -176,10 +176,11 @@ class VideosPage(QWidget):
                                  "video(s) with the current Settings (model, device, language, prompt, "
                                  "speaker labels). The previous transcript is kept once as <name>.orig.txt.")
         self.btn_retr.clicked.connect(self._retranscribe)
-        self.btn_names = QPushButton("Name speakers…")
-        self.btn_names.setToolTip("Rename SPEAKER_1 / SPEAKER_2 … to real names in the transcript")
+        # one context button: "Add speaker labels" for a plain transcript, "Name speakers…" once labelled
+        self.btn_names = QPushButton("Add speaker labels")
+        self.btn_names.setToolTip("Detect who spoke when and label the transcript paragraphs")
         self.btn_names.setEnabled(False)
-        self.btn_names.clicked.connect(self._name_speakers)
+        self.btn_names.clicked.connect(self._speakers_btn)
 
         self.txt = QPlainTextEdit()
         self.txt.setReadOnly(True)
@@ -319,7 +320,17 @@ class VideosPage(QWidget):
         text = br.read_transcript(v)
         sp = br.speaker_summary(v)
         sp_txt = ("   ·   " + ", ".join(f"{s['label']} {s['share']}%" for s in sp["speakers"])) if sp else ""
-        self.btn_names.setEnabled(bool(sp))
+        if sp:
+            self.btn_names.setText("Name speakers…")
+            self.btn_names.setToolTip("Rename SPEAKER_1 / SPEAKER_2 … to real names in the transcript")
+            self.btn_names.setEnabled(True)
+        else:
+            self.btn_names.setText("Add speaker labels")
+            self.btn_names.setToolTip(
+                "Detect who spoke when and label the transcript paragraphs, reusing the cached Whisper "
+                "words (no re-transcription). Needs pyannote.audio + torch and a Hugging Face token — "
+                "see Settings → Transcription.")
+            self.btn_names.setEnabled(bool(text))
         self._tr_segments, self._tr_ranges = [], []
         if text:
             self.txt.setPlainText(text)
@@ -561,7 +572,65 @@ class VideosPage(QWidget):
             self._show_transcript(self._current)
         self.win.status_msg(msg)
 
-    # ---------------------------------------------------------------- speaker naming
+    # ---------------------------------------------------------------- speaker labels / naming
+    def _speakers_btn(self):
+        """Context action: add speaker labels to a plain transcript, or name existing speakers."""
+        v = self._current
+        if not v:
+            return
+        if br.speaker_summary(v):
+            self._name_speakers()
+        else:
+            self._add_speakers()
+
+    def _add_speakers(self):
+        """Label an existing transcript with speakers (diarization on the cached Whisper words)."""
+        v = self._current
+        if not v:
+            return
+        if not br.read_transcript(v):
+            QMessageBox.information(self, "No transcript", "Transcribe this video first, then add speaker labels.")
+            return
+        ok, msg = br.diarization_status()
+        if not ok:
+            QMessageBox.warning(self, "Speaker labels unavailable",
+                                "Speaker labels need pyannote.audio + torch in the venv, plus a "
+                                "Hugging Face token (Settings → Transcription).\n\n" + msg)
+            return
+        st = br.tr_settings()
+        dev = br.settings()["diar_device"]
+        if br.settings()["confirm_retranscribe"]:
+            if QMessageBox.question(
+                    self, "Add speaker labels?",
+                    f"Label “{v['title'][:60]}” with speakers?\n\n"
+                    "Who spoke when is detected with pyannote and aligned to the existing Whisper words — "
+                    "no re-transcription.\n"
+                    f"Speaker-labels device: {dev}  ·  Whisper model of the words: {st['model']}\n\n"
+                    "The plain transcript is rewritten as speaker-labelled paragraphs and kept once as "
+                    "<name>.orig.txt.") != QMessageBox.Yes:
+                return
+        self.win.run_task(f"Adding speaker labels: {v['title'][:40]}", br.diarize_video,
+                          self._speakers_done, v, st["model"], st["device"],
+                          on_progress=self._diar_progress)
+
+    def _diar_progress(self, d: dict):
+        parts = [d.get("file") or ""]
+        if d.get("pct") is not None:
+            parts.append(f"{float(d.get('pct') or 0):.0f}%")
+        if d.get("speed"):
+            parts.append(str(d["speed"]))
+        self.win.status_msg(" · ".join(p for p in parts if p))
+
+    def _speakers_done(self, meta):
+        sp = meta.get("speakers") or []
+        msg = (f"Speaker labels added — {meta.get('speaker_count', len(sp))} speaker(s): "
+               + ", ".join(f"{s['label']} {s['share']}%" for s in sp[:8]))
+        self.win.log(msg)
+        self.win.reload_sources()
+        if self._current:
+            self._show_transcript(self._current)
+        self.win.status_msg(msg)
+
     def _name_speakers(self):
         v = self._current
         if not v:
@@ -580,3 +649,5 @@ class VideosPage(QWidget):
             return
         self.win.status_msg("Speaker names: " + ", ".join(f"{k} → {n}" for k, n in dlg.mapping.items()))
         self.win.reload_sources()
+        if self._current:
+            self._show_transcript(self._current)          # show the renamed paragraphs

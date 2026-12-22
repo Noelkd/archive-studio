@@ -60,7 +60,10 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   paragraphs jump too). Changed the transcription settings later? **Re-transcribe selected**
   redoes the chosen videos from scratch with the current model, language, prompt and
   speaker-label mode (cached words are ignored, the previous transcript is kept once as
-  `<name>.orig.txt`); the transcript header flags anything made with older settings.
+  `<name>.orig.txt`); the transcript header flags anything made with older settings. A plain
+  transcript can get speakers without redoing the ASR: the button reads **Add speaker labels**
+  (pyannote on the cached Whisper words — no re-transcription) and becomes **Name speakers…**
+  once labelled.
 - **Title Cards** — make 1080p title cards, quote beats and "what follows" tiles, with a live
   preview.
 - **Search & Cut** — type a phrase you remember; the app finds where it was said and cuts it

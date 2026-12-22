@@ -1698,9 +1698,10 @@ def transcript_stale(v: dict) -> tuple[bool, str]:
         diffs.append(f"language {meta.get('language') or 'auto'} → {s['whisper_lang'] or 'auto'}")
     if (meta.get("prompt") or "").strip() != (s["whisper_prompt"] or "").strip():
         diffs.append("prompt changed")
-    want_spk = s["transcribe_mode"] == "speakers"
-    if bool(meta.get("speakers")) != want_spk:
-        diffs.append("speaker labels " + ("off → on" if want_spk else "on → off"))
+    # Only flag when Settings ask for speaker labels the transcript does not have. Labels added
+    # on demand ("Add speaker labels") while Settings say text-only are fine — they are a superset.
+    if s["transcribe_mode"] == "speakers" and not bool(meta.get("speakers")):
+        diffs.append("speaker labels missing")
     if not diffs:
         return False, ""
     return True, ", ".join(diffs)
