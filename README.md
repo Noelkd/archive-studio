@@ -14,7 +14,8 @@ app\                      the application code
                           page_search.py, page_library.py, page_timeline.py, page_cards.py,
                           page_videos.py, page_download.py
   assets\archive_studio.ico
-scripts\setup.ps1         one-shot setup: venv (Python 3.11) + requirements + ffmpeg download
+scripts\setup.ps1         one-shot setup: venv (Python 3.11) + requirements + ffmpeg + shortcut
+setup.bat                 double-click wrapper that runs scripts\setup.ps1
 requirements.txt          core runtime (PySide6, faster-whisper, yt-dlp, Pillow, CUDA libs, …)
 requirements-diarization.txt   optional speaker labels (PyTorch CUDA + pyannote.audio)
 Archive Studio.bat        launcher (runs app\main.py with venv\Scripts\pythonw.exe — no console)
@@ -26,18 +27,34 @@ Not in git (`.gitignore`): `venv\` (recreated by setup), `ffmpeg\*.exe` (fetched
 
 ## Install from a fresh clone
 
-Needs **Python 3.11** (python.org installer, "Add to PATH") and an internet connection:
+Needs **Python 3.11** (python.org installer, "Add to PATH") and an internet connection. If Python
+3.11 is missing the setup script tries to install it with `winget` first.
 
 ```powershell
-git clone https://github.com/<you>/archive-studio.git "D:\Archive Studio"
+git clone https://github.com/Noelkd/archive-studio.git "D:\Archive Studio"
 cd "D:\Archive Studio"
-powershell -ExecutionPolicy Bypass -File scripts\setup.ps1              # core app + ffmpeg
-powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 -Diarization # + PyTorch/pyannote
+.\setup.bat                                                            # or double-click setup.bat
+# or, from PowerShell:
+powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
-`-Diarization` is optional (adds ~4 GB; needed only for *Text + speaker labels*). It prints the
-three Hugging Face pages to accept and the `hf.exe auth login` step. `-NoFfmpeg` skips the ffmpeg
-download. Setup is re-runnable; it reuses an existing `venv\`.
+What the script does, in order:
+
+1. finds Python 3.11 (or installs it via `winget`)
+2. creates `venv\` and installs `requirements.txt` (PySide6, faster-whisper, yt-dlp, Pillow, CUDA libs)
+3. installs the speaker-diarization stack (`requirements-diarization.txt`: PyTorch CUDA + pyannote)
+4. downloads static `ffmpeg.exe` / `ffprobe.exe` / `ffplay.exe` into `ffmpeg\`
+5. creates an **Archive Studio** Desktop shortcut
+6. runs a self-check (imports, app engine + bridge, ffmpeg) and, for diarization, checks whether a
+   Hugging Face token is stored — if not it prints the three model pages to accept and the
+   `venv\Scripts\hf.exe auth login` step
+
+Options: `-CoreOnly` skips PyTorch/pyannote (≈4 GB; speaker labels stay disabled), `-NoFfmpeg`
+skips the ffmpeg download, `-NoShortcut` skips the Desktop shortcut. The script is re-runnable and
+reuses an existing `venv\`. Everything runs locally; nothing is sent anywhere except the package
+and ffmpeg downloads.
+
+After setup: launch with `Archive Studio.bat` or the Desktop shortcut.
 
 ## Launch
 
