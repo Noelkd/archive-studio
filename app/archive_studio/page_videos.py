@@ -307,6 +307,8 @@ class VideosPage(QWidget):
         self.lbl_title.setWordWrap(True)
         self.lbl_title.setStyleSheet("font-weight:600;")
         self.player = VideoPlayer()
+        self._hl_idx: int | None = None            # transcript paragraph currently highlighted
+        self.player.positionChanged.connect(self._follow_playhead)
         self.player.setMinimumHeight(180)
 
         self.sp_t0 = QDoubleSpinBox()
@@ -574,6 +576,7 @@ class VideosPage(QWidget):
             self.lbl_tr.setText("Transcript — none yet")
             self.ed_find.setEnabled(False)
         self.txt.setExtraSelections([])
+        self._hl_idx = None
         self.btn_edit.setEnabled(bool(text))
         self.btn_versions.setEnabled(bool(text))
         self.txt.viewport().setCursor(Qt.PointingHandCursor
@@ -615,32 +618,98 @@ class VideosPage(QWidget):
         """Seek the preview video to the timed paragraph under (or nearest to) a transcript click."""
         if not self._tr_ranges or not self._current:
             return
-        best = None
-        for a, b, seg in self._tr_ranges:
+        best_i = None
+        for i, (a, b, seg) in enumerate(self._tr_ranges):
             if a <= pos <= b:
-                best = (a, b, seg)
+                best_i = i
                 break
-        if best is None:      # clicked in the blank space between paragraphs -> nearest paragraph
-            best = min(self._tr_ranges, key=lambda r: min(abs(pos - r[0]), abs(pos - r[1])))
-        a, b, seg = best
+        if best_i is None:    # clicked in the blank space between paragraphs -> nearest paragraph
+            best_i = min(range(len(self._tr_ranges)),
+                         key=lambda i: min(abs(pos - self._tr_ranges[i][0]), abs(pos - self._tr_ranges[i][1])))
+        a, b, seg = self._tr_ranges[best_i]
         start = float(seg.get("start") or 0.0)
         self.player.seek_and_play(max(0.0, start - 0.25), self._current["mp4"])
+        self._hl_idx = None
+        self._highlight_segment(best_i)                 # immediate feedback; follow keeps it in sync
+        who = seg.get("speaker")
+        self.win.status_msg(f"▶ {br.fmt_time(start)} — " + (f"{who}: " if who else "") +
+                            (seg.get("text") or "")[:80])
+
+    # ---------------------------------------------------------------- follow the playhead
+    def _seg_index_for(self, t: float) -> int | None:
+        """Index of the timed paragraph being spoken at time t (None before the first one)."""
+        idx = None
+        for i, (_a, _b, seg) in enumerate(self._tr_ranges):
+            if float(seg.get("start") or 0.0) <= t + 0.05:
+                idx = i
+            else:
+                break
+        return idx
+
+    def _follow_playhead(self, t: float):
+        """Highlight (and reveal) the transcript paragraph that is being spoken as the video plays."""
+        if self._editing or not self._tr_ranges or not self._current:
+            return
+        # only follow when the preview is playing THIS video (not a clip / another file)
+        if not self.player._path or os.path.abspath(self._current.get("mp4", "")) != self.player._path:
+            return
+        idx = self._seg_index_for(float(t))
+        if idx is not None:
+            self._highlight_segment(idx)
+
+    def _highlight_segment(self, idx: int):
+        """Amber highlight on the timed paragraph at `idx`; scrolls it into view when it changes."""
+        if not (0 <= idx < len(self._tr_ranges)):
+            return
+        if idx == self._hl_idx:
+            return
+        a, b, seg = self._tr_ranges[idx]
         sel = QTextEdit.ExtraSelection()
         fmt = QTextCharFormat()
-        fmt.setBackground(QColor(224, 160, 48, 70))
+        fmt.setBackground(QColor(224, 160, 48, 95))
         c = QTextCursor(self.txt.document())
         c.setPosition(a)
         c.setPosition(b, QTextCursor.KeepAnchor)
         sel.cursor = c
         sel.format = fmt
         self.txt.setExtraSelections([sel])
-        who = seg.get("speaker")
-        self.win.status_msg(f"▶ {br.fmt_time(start)} — " + (f"{who}: " if who else "") +
-                            (seg.get("text") or "")[:80])
+        self._hl_idx = idx
+        self._scroll_to_pos(a)
+
+    def _scroll_to_pos(self, pos: int):
+        """Keep the highlighted paragraph inside the transcript view (a little below the top).
+
+        QPlainTextEdit's vertical scrollbar counts text blocks, so scroll to the block of the
+        paragraph minus a small margin instead of pixels.
+        """
+        doc = self.txt.document()
+        blk = doc.findBlock(pos)
+        if not blk.isValid():
+            return
+        sb = self.txt.verticalScrollBar()
+        c = QTextCursor(doc)
+        c.setPosition(pos)
+        lh = max(8, self.txt.fontMetrics().lineSpacing())
+        vh = self.txt.viewport().height()
+        sb.setValue(min(sb.maximum(), max(sb.minimum(), blk.blockNumber() - 1)))
+        for _ in range(8):                        # nudge by whole blocks until it sits near the top
+            top = self.txt.cursorRect(c).top()
+            if 0 <= top <= vh - 24:
+                break
+            step = int(round((top - 24) / lh))
+            if step == 0:
+                step = 1 if top > 0 else -1
+            nv = max(sb.minimum(), min(sb.maximum(), sb.value() + step))
+            if nv == sb.value():
+                break
+            sb.setValue(nv)
 
     # ---------------------------------------------------------------- edit text + versions
     def _set_editing(self, on: bool):
         self._editing = bool(on)
+        if on:
+            self._hl_idx = None
+            self.txt.setExtraSelections([])
         self.txt.setReadOnly(not on)
         self.btn_edit.setText("Save changes" if on else "Edit text")
         self.btn_edit_cancel.setVisible(on)

@@ -55,7 +55,8 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   channels too) or other sites, or import files from your PC. Subtitles become transcripts.
 - **Videos & Transcripts** — browse your videos, transcribe one or many, label speakers and
   give them names, read and search transcripts, preview a video and cut a range. Click any
-  paragraph in a transcript and the preview jumps to that moment and plays (timings are saved
+  paragraph in a transcript and the preview jumps to that moment and plays — and as the video
+  plays, the paragraph being spoken is highlighted and scrolled into view (timings are saved
   when the transcript is made, from Whisper or from downloaded subtitles; speaker-labelled
   paragraphs jump too). Changed the transcription settings later? **Re-transcribe selected**
   redoes the chosen videos from scratch with the current model, language, prompt and
