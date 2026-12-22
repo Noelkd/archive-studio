@@ -19,7 +19,8 @@ MODEL_HINTS = {
     "small.en": "fast, English only",
     "large-v3": "best accuracy, slowest, needs the most GPU memory",
     "large-v2": "previous large model",
-    "base.en": "fastest, English only, lower accuracy",
+    "base.en": "fast, English only, lower accuracy",
+    "tiny.en": "smallest and fastest, English only, least accurate",
 }
 LANG_LABEL = {"": "Auto-detect", "en": "English"}
 QUALITY_LABELS = {"1080": "Best up to 1080p (mp4)", "720": "Best up to 720p (mp4)",
@@ -131,6 +132,10 @@ class SettingsDialog(QDialog):
                           "pyannote/speaker-diarization-community-1, pyannote/segmentation-3.0 and "
                           "pyannote/embedding, create a read token, then run "
                           "venv\\Scripts\\hf.exe auth login (Windows) or venv/bin/hf auth login (Linux)."))
+        v.addWidget(_hint("Changed the model, language, prompt or speaker-label mode after a transcript "
+                          "was made? Videos & Transcripts marks such transcripts with “made with other "
+                          "settings” — press “Re-transcribe selected” (or just Transcribe selected on an "
+                          "already-transcribed video) to redo them with these settings."))
         v.addStretch()
         self._check_hf(silent=True)
         return w

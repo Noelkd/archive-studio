@@ -171,6 +171,11 @@ class VideosPage(QWidget):
         self.btn_missing = QPushButton("Transcribe all missing")
         self.btn_missing.setToolTip("Transcribe every video in this archive that has no transcript yet")
         self.btn_missing.clicked.connect(self._transcribe_missing)
+        self.btn_retr = QPushButton("Re-transcribe selected")
+        self.btn_retr.setToolTip("Ignore existing transcripts and cached Whisper words; redo the selected "
+                                 "video(s) with the current Settings (model, device, language, prompt, "
+                                 "speaker labels). The previous transcript is kept once as <name>.orig.txt.")
+        self.btn_retr.clicked.connect(self._retranscribe)
         self.btn_names = QPushButton("Name speakers…")
         self.btn_names.setToolTip("Rename SPEAKER_1 / SPEAKER_2 … to real names in the transcript")
         self.btn_names.setEnabled(False)
@@ -193,6 +198,7 @@ class VideosPage(QWidget):
         tr_row = QHBoxLayout()
         tr_row.addWidget(self.btn_transcribe)
         tr_row.addWidget(self.btn_missing)
+        tr_row.addWidget(self.btn_retr)
         tr_row.addWidget(self.btn_names)
         tr_row.addStretch()
         lbl_opts = QLabel("Options: Settings → Transcription")
@@ -322,7 +328,10 @@ class VideosPage(QWidget):
             self._tr_ranges = self._build_ranges(text, segs)
             hint = "   ·   click a paragraph to jump the video there" if self._tr_ranges else \
                    "   ·   no timings for this transcript yet — retranscribe to enable click-to-jump"
-            self.lbl_tr.setText(f"Transcript — {len(text):,} chars" + sp_txt + hint)
+            stale, why = br.transcript_stale(v)
+            stale_txt = ("   ·   ⚠ made with other settings (" + why +
+                         ") — press “Re-transcribe selected” to apply the current Settings") if stale else ""
+            self.lbl_tr.setText(f"Transcript — {len(text):,} chars" + sp_txt + hint + stale_txt)
             self.ed_find.setEnabled(True)
         else:
             self.txt.setPlainText("No transcript for this video yet.\n\n"
@@ -442,49 +451,97 @@ class VideosPage(QWidget):
         self.player.load(meta["clip"], autoplay=True)
 
     # ---------------------------------------------------------------- transcribe (multi)
+    @staticmethod
+    def _tr_plan():
+        """(speakers, model, device, summary, note) from the current Settings."""
+        st = br.tr_settings()
+        s = br.settings()
+        speakers = st["mode"] == "speakers"
+        note = ""
+        if speakers and not br.diarization_status()[0]:
+            speakers = False
+            note = "Speaker labels are unavailable here — transcribing as text only."
+        lang = s["whisper_lang"] or "auto"
+        summary = (f"Whisper {st['model']} on {st['device']}, language {lang}"
+                   + (", prompt set" if s["whisper_prompt"] else "")
+                   + (", speaker labels on" if speakers else ", text only"))
+        return speakers, st["model"], st["device"], summary, note
+
+    def _start_batch(self, vids, model, device, speakers, force: bool):
+        label = "Re-transcribing" if force else "Transcribing"
+        if len(vids) > 1:
+            label += f" {len(vids)} videos"
+        elif vids:
+            label += f": {vids[0]['title'][:40]}"
+        self.win.run_task(label, self._batch_job, self._transcribed, vids, model, device,
+                          speakers, force, on_progress=self._progress)
+
     def _transcribe(self):
         vids = self.selected_videos()
         if not vids:
             QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
-        st = br.tr_settings()
-        speakers = st["mode"] == "speakers"
-        if speakers and not br.diarization_status()[0]:
-            speakers = False
-            self.win.log("Speaker labels are unavailable here — transcribing as text only.")
+        speakers, model, device, summary, note = self._tr_plan()
+        if note:
+            self.win.log(note)
+        confirm = br.settings()["confirm_retranscribe"]
         have = [v for v in vids if v.get("has_transcript")]
-        if speakers and have and st["confirm_retranscribe"]:
+        force = False
+        if len(have) == len(vids) and vids:
+            # everything selected is already transcribed: offer to redo it with the current settings
+            if confirm and QMessageBox.question(
+                    self, "Re-transcribe?",
+                    f"All {len(vids)} selected video(s) already have a transcript.\n\n"
+                    f"Re-transcribe with the current settings ({summary})?\n\n"
+                    "Existing transcripts are kept once as <name>.orig.txt.") != QMessageBox.Yes:
+                return
+            force = True
+        elif have and speakers and confirm:
             if QMessageBox.question(self, "Re-run with speaker labels?",
                                     f"{len(have)} of {len(vids)} selected video(s) already have a transcript.\n"
-                                    "They will be re-labelled with speakers (original kept once as <name>.orig.txt).\n\n"
+                                    f"They will be re-transcribed and re-labelled using current settings ({summary}).\n"
+                                    "The original transcript is kept once as <name>.orig.txt.\n\n"
                                     "Continue?") != QMessageBox.Yes:
                 return
-        label = "Transcribing" if len(vids) == 1 else f"Transcribing {len(vids)} videos"
-        if len(vids) == 1:
-            label += f": {vids[0]['title'][:40]}"
-        self.win.run_task(label, self._batch_job, self._transcribed, vids,
-                          st["model"], st["device"], speakers, on_progress=self._progress)
+            force = True
+        self._start_batch(vids, model, device, speakers, force)
+
+    def _retranscribe(self):
+        """Redo the selected video(s) from scratch with the current Settings, ignoring caches."""
+        vids = self.selected_videos()
+        if not vids:
+            QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
+            return
+        speakers, model, device, summary, note = self._tr_plan()
+        if note:
+            self.win.log(note)
+        if br.settings()["confirm_retranscribe"]:
+            if QMessageBox.question(
+                    self, "Re-transcribe with current settings?",
+                    f"Re-transcribe {len(vids)} video(s) from scratch:\n\n    {summary}\n\n"
+                    "Cached Whisper words and existing transcripts are ignored and replaced.\n"
+                    "The previous transcript is kept once as <name>.orig.txt.") != QMessageBox.Yes:
+                return
+        self._start_batch(vids, model, device, speakers, True)
 
     def _transcribe_missing(self):
         vids = [v for v in self.filtered if not v.get("has_transcript")]
         if not vids:
             QMessageBox.information(self, "Nothing missing", "Every video shown already has a transcript.")
             return
-        st = br.tr_settings()
+        speakers, model, device, summary, note = self._tr_plan()
+        if note:
+            self.win.log(note)
         if br.settings()["confirm_retranscribe"]:
             if QMessageBox.question(self, "Transcribe all missing",
-                                    f"Transcribe {len(vids)} video(s) that have no transcript yet?") != QMessageBox.Yes:
+                                    f"Transcribe {len(vids)} video(s) that have no transcript yet?\n\n"
+                                    f"{summary}") != QMessageBox.Yes:
                 return
-        speakers = st["mode"] == "speakers"
-        if speakers and not br.diarization_status()[0]:
-            speakers = False
-            self.win.log("Speaker labels are unavailable here — transcribing as text only.")
-        self.win.run_task(f"Transcribing {len(vids)} videos", self._batch_job, self._transcribed, vids,
-                          st["model"], st["device"], speakers, on_progress=self._progress)
+        self._start_batch(vids, model, device, speakers, False)
 
     @staticmethod
-    def _batch_job(vids, model, device, speakers, log=None, progress=None):
-        return br.transcribe_many(vids, model, device, speakers, log, progress)
+    def _batch_job(vids, model, device, speakers, force=False, log=None, progress=None):
+        return br.transcribe_many(vids, model, device, speakers, log, progress, force)
 
     def _progress(self, d: dict):
         self.win.status_msg(f"Transcribing {d.get('index')}/{d.get('total')}: {d.get('title', '')[:60]}")
@@ -500,6 +557,8 @@ class VideosPage(QWidget):
                 for r in spk[:4])
         self.win.log(msg)
         self.win.reload_sources()
+        if self._current:                       # refresh transcript pane (new text / stale hint gone)
+            self._show_transcript(self._current)
         self.win.status_msg(msg)
 
     # ---------------------------------------------------------------- speaker naming

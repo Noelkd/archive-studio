@@ -57,7 +57,10 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   give them names, read and search transcripts, preview a video and cut a range. Click any
   paragraph in a transcript and the preview jumps to that moment and plays (timings are saved
   when the transcript is made, from Whisper or from downloaded subtitles; speaker-labelled
-  paragraphs jump too).
+  paragraphs jump too). Changed the transcription settings later? **Re-transcribe selected**
+  redoes the chosen videos from scratch with the current model, language, prompt and
+  speaker-label mode (cached words are ignored, the previous transcript is kept once as
+  `<name>.orig.txt`); the transcript header flags anything made with older settings.
 - **Title Cards** — make 1080p title cards, quote beats and "what follows" tiles, with a live
   preview.
 - **Search & Cut** — type a phrase you remember; the app finds where it was said and cuts it

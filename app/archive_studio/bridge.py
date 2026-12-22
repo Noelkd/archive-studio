@@ -111,7 +111,7 @@ core.get_model = _get_model  # lets the UI switch model/device without a restart
 # ----------------------------------------------------------------------------- config
 
 # Transcription settings (edited in Settings -> Transcription settings, stored in config.json)
-TR_MODELS = ["medium", "small.en", "large-v3", "large-v2", "base.en"]
+TR_MODELS = ["medium", "small.en", "large-v3", "large-v2", "base.en", "tiny.en"]
 TR_DEVICES = ["cuda", "cpu"]
 TR_MODES = [("Text only", "text"), ("Text + speaker labels", "speakers")]
 
@@ -625,25 +625,26 @@ def _write_transcript_from_words(v: dict, words: list[dict]) -> str:
 
 
 def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=None,
-                     write_txt: bool = True) -> list[dict]:
+                     write_txt: bool = True, force: bool = False) -> list[dict]:
     """Full word-level transcription (cached); writes a .txt transcript if the video has none.
 
     write_txt=False stops before writing a plain transcript - used when speaker labelling will
     write the transcript directly, so no speaker-less copy is ever created (or backed up).
+    force=True ignores the cached Whisper words and the existing transcript (which is backed up
+    once as <name>.orig.txt) and redoes the ASR with the current settings.
     """
     log = log or (lambda s: None)
     st = settings()
     lang = st["whisper_lang"]
     prompt = st["whisper_prompt"]
     tag = slug(v["title"], 48)
-    # default English/no-prompt keeps the historical cache name; other options get their own cache
-    suff = "" if (lang in ("", "en") and not prompt) else "_" + slug(f"{lang or 'auto'}_{prompt[:24]}", 20)
-    cache = os.path.join(ASR_DIR, f"{tag}__full{suff}.json")
-    if os.path.exists(cache):
+    stem = _full_cache_name(tag)
+    cache = os.path.join(ASR_DIR, stem + ".json")
+    if os.path.exists(cache) and not force:
         words = read_json(cache, []) or []
     else:
-        log(f"Transcribing full audio: {v['title'][:60]} …")
-        wav = os.path.join(WAV_DIR, f"{tag}__full{suff}.wav")
+        log(f"Transcribing full audio: {v['title'][:60]} …" + ("  (ignoring cached words)" if force else ""))
+        wav = os.path.join(WAV_DIR, stem + ".wav")
         core._extract(v["mp4"], wav)
         words = core._transcribe_wav(wav, 0.0, model, device, language=lang, prompt=prompt or None)
         try:
@@ -651,9 +652,14 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
         except OSError:
             pass
         write_json(cache, words)
-    if write_txt and (not v.get("txt") or not os.path.exists(v["txt"])):
+    asr = {"model": model, "language": lang, "prompt": prompt, "speakers": False}
+    if write_txt and (force or not v.get("txt") or not os.path.exists(v["txt"])):
+        if force and v.get("txt") and os.path.exists(v["txt"]):
+            bak = os.path.splitext(v["txt"])[0] + ".orig.txt"
+            if not os.path.exists(bak):
+                shutil.copy2(v["txt"], bak)                    # keep the previous transcript once
         p = _write_transcript_from_words(v, words)
-        save_segments(v, _paragraphs_from_words(words))       # lets the UI click-to-seek
+        save_segments(v, _paragraphs_from_words(words), asr=asr)   # timings + which settings made it
         log(f"Transcript written: {p}")
     elif write_txt and v.get("txt") and os.path.exists(v["txt"]) \
             and not os.path.exists(_segments_path(v)) and not os.path.exists(_speakers_path(v)):
@@ -665,7 +671,7 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
         except OSError:
             existing = ""
         if existing and asr_text and (existing == asr_text or existing[:400] == asr_text[:400]):
-            save_segments(v, segs)
+            save_segments(v, segs, asr=asr)
             log("Transcript timings saved (click a paragraph to jump the video).")
     return words
 
@@ -1661,12 +1667,51 @@ def _segments_path(v: dict) -> str:
     return os.path.join(STUDIO, "segments", slug(v["title"], 48) + ".json")
 
 
-def save_segments(v: dict, segments: list[dict], source: str = "whisper"):
+def save_segments(v: dict, segments: list[dict], source: str = "whisper", asr: dict | None = None):
+    """Write the timings sidecar; `asr` records the transcription settings that produced it."""
     if not STUDIO or not segments:
         return
-    write_json(_segments_path(v), {"title": v.get("title", ""), "mp4": v.get("mp4", ""),
-                                   "source": source, "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                   "segments": segments})
+    j = {"title": v.get("title", ""), "mp4": v.get("mp4", ""), "source": source,
+         "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "segments": segments}
+    if asr:
+        j["asr"] = asr
+    write_json(_segments_path(v), j)
+
+
+def transcript_asr_meta(v: dict) -> dict | None:
+    """Transcription settings used to make this transcript: {model, language, prompt, speakers}."""
+    j = read_json(_segments_path(v))
+    meta = j.get("asr") if isinstance(j, dict) else None
+    return meta if isinstance(meta, dict) else None
+
+
+def transcript_stale(v: dict) -> tuple[bool, str]:
+    """(True, reason) when the transcript was made with different Settings than the current ones."""
+    meta = transcript_asr_meta(v)
+    if not meta:
+        return False, ""
+    s = settings()
+    diffs = []
+    if meta.get("model") and meta["model"] != s["whisper_model"]:
+        diffs.append(f"model {meta['model']} → {s['whisper_model']}")
+    if "language" in meta and (meta.get("language") or "") != (s["whisper_lang"] or ""):
+        diffs.append(f"language {meta.get('language') or 'auto'} → {s['whisper_lang'] or 'auto'}")
+    if (meta.get("prompt") or "").strip() != (s["whisper_prompt"] or "").strip():
+        diffs.append("prompt changed")
+    want_spk = s["transcribe_mode"] == "speakers"
+    if bool(meta.get("speakers")) != want_spk:
+        diffs.append("speaker labels " + ("off → on" if want_spk else "on → off"))
+    if not diffs:
+        return False, ""
+    return True, ", ".join(diffs)
+
+
+def _full_cache_name(tag: str) -> str:
+    """Cache file stem for full-audio words; default English/no-prompt keeps the historical name."""
+    s = settings()
+    lang, prompt = s["whisper_lang"], s["whisper_prompt"]
+    suff = "" if (lang in ("", "en") and not prompt) else "_" + slug(f"{lang or 'auto'}_{prompt[:24]}", 20)
+    return f"{tag}__full{suff}"
 
 
 def transcript_segments(v: dict) -> list[dict] | None:
@@ -1700,11 +1745,13 @@ def _word_text(ws: list[dict]) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
-def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None, progress=None) -> dict:
+def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None, progress=None,
+                  force: bool = False) -> dict:
     """Who spoke when: pyannote diarization aligned to Whisper word timestamps.
 
     Writes build/studio/speakers/<tag>.json (turns, per-speaker talk time, paragraph segments)
     and rewrites the transcript as speaker-labelled paragraphs ("SPEAKER_1: ...").
+    force=True ignores the cached Whisper words (re-runs the ASR with the current settings).
     """
     log = log or (lambda s: None)
     progress = progress or (lambda d: None)
@@ -1717,11 +1764,13 @@ def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None
 
     # word-level text (cached full ASR; transcribe if this video has never been done)
     tag = slug(v["title"], 48)
-    cache = os.path.join(ASR_DIR, f"{tag}__full.json")
-    words = read_json(cache) if os.path.exists(cache) else None
+    words = None
+    if not force:
+        cache = os.path.join(ASR_DIR, _full_cache_name(tag) + ".json")
+        words = read_json(cache) if os.path.exists(cache) else None
     if not words:
         # no plain transcript: the speaker-labelled one is written below in a single pass
-        words = transcribe_video(v, model, device, log, write_txt=False)
+        words = transcribe_video(v, model, device, log, write_txt=False, force=force)
     dur = float((v.get("probe") or {}).get("dur") or 0.0) or float(words[-1]["e"])
 
     log(f"Detecting speakers in “{v['title'][:60]}” ({fmt_time(dur)}) …")
@@ -1829,7 +1878,9 @@ def diarize_video(v: dict, model: str = "medium", device: str = "cuda", log=None
             "speaker_count": len(speakers), "speakers": speakers,
             "turns": turns, "segments": segs, "transcript": tpath}
     write_json(_speakers_path(v), meta)
-    save_segments(v, segs)                                     # generic timings sidecar too
+    _s = settings()
+    save_segments(v, segs, asr={"model": model, "language": _s["whisper_lang"],
+                                "prompt": _s["whisper_prompt"], "speakers": True})   # timings + settings used
     progress({"pct": 100, "file": v["title"], "speed": "", "eta": ""})
     log(f"Speakers: {len(speakers)} — " + ", ".join(f"{s_['label']} {s_['share']}%" for s_ in speakers)
         + f"  ({len(segs)} paragraphs, diarized in {elapsed:.0f}s)")
@@ -1903,21 +1954,25 @@ def rename_speakers(v: dict, mapping: dict, log=None) -> dict:
 
 
 def transcribe_many(videos: list[dict], model: str = "medium", device: str = "cuda",
-                    speakers: bool = True, log=None, progress=None) -> list[dict]:
-    """Transcribe (and optionally diarize) a list of videos one after another."""
+                    speakers: bool = True, log=None, progress=None, force: bool = False) -> list[dict]:
+    """Transcribe (and optionally diarize) a list of videos one after another.
+
+    force=True (Re-transcribe): ignore cached ASR words and existing transcripts and redo the
+    work with the current settings; existing transcripts are backed up once as <name>.orig.txt.
+    """
     log = log or (lambda s: None)
     progress = progress or (lambda d: None)
     results = []
     n = len(videos)
     for i, v in enumerate(videos):
         progress({"index": i + 1, "total": n, "title": v["title"]})
-        log(f"[{i + 1}/{n}] {v['title'][:70]}")
+        log(f"[{i + 1}/{n}] {v['title'][:70]}" + ("  (re-transcribe)" if force else ""))
         # with speakers on, never write a speaker-less transcript first: diarize_video writes the
         # labelled one directly (and only backs up a transcript that already existed)
-        words = transcribe_video(v, model, device, log, write_txt=not speakers)
+        words = transcribe_video(v, model, device, log, write_txt=not speakers, force=force)
         res = {"title": v["title"], "mp4": v["mp4"], "words": len(words), "speakers": None}
         if speakers:
-            res["speakers"] = diarize_video(v, model, device, log)["speakers"]
+            res["speakers"] = diarize_video(v, model, device, log, force=force)["speakers"]
         results.append(res)
     log(f"Batch finished: {n} video(s) — {sum(r['words'] for r in results)} words"
         + (f", speakers in {sum(1 for r in results if r.get('speakers'))}/{n}" if speakers else ""))
