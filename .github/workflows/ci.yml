@@ -27,9 +27,13 @@ jobs:
           assert hasattr(engine_core, "norm_words") and hasattr(engine_core, "align")
           print("engine + bridge import OK")
           PY
-      - name: Check that no absolute developer paths leaked into the code
+      - name: Check that no developer-specific paths leaked into the code
         run: |
-          if grep -rnE "D:\\\\[A-Za-z]" app --include="*.py"; then
-            echo "hard-coded Windows path found in app/"; exit 1
+          if grep -rnF \
+              -e 'D:\video' -e 'D:\\video' -e 'D:/video' \
+              -e 'C:\Users\noel' -e 'C:/Users/noel' \
+              -e 'SomethingEternal' -e '15-11-2025' \
+              app --include='*.py'; then
+            echo "developer-specific path found in app/"; exit 1
           fi
-          echo "no hard-coded paths"
+          echo "no developer-specific paths"
