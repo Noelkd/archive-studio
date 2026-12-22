@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QGroupBox,
@@ -140,9 +141,9 @@ class DownloadPage(QWidget):
             w.setEnabled(ok)
         ver = br.ytdlp_version()
         self.lbl_info.setText(
-            f"yt-dlp {ver} · ffmpeg ready · YouTube downloads use the EJS JS solver (needs Deno/Node on PATH, "
-            f"which is present on this machine). Files are saved to the archive root; subtitles become transcripts."
-            if ver else "yt-dlp is not installed — run: tools\\venv\\Scripts\\python.exe -m pip install yt-dlp")
+            f"yt-dlp {ver} · ffmpeg ready · YouTube downloads use the EJS JS solver (needs Deno/Node on PATH). "
+            f"Files are saved to the archive root; subtitles become transcripts."
+            if ver else f'yt-dlp is not installed — run: "{sys.executable}" -m pip install yt-dlp')
 
     def _on_progress(self, d: dict):
         pct = float(d.get("pct") or 0.0)

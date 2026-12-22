@@ -2,29 +2,29 @@
 
 A one-stop shop for working with video archives: bring in videos from YouTube or your own
 files, transcribe them, find the moments that matter, cut clips, add title cards, arrange
-them on a timeline and export the finished video. Free, local, Windows.
+them on a timeline and export the finished video. Free, local, Windows and Linux.
 
 ## Minimum system requirements
 
-- **OS:** Windows 10 or 11, 64-bit
-- **CPU:** any 64-bit x86 processor (dual-core or better)
+- **OS:** Windows 10 or 11 (64-bit), or Linux (x86_64 or arm64). macOS is not officially
+  supported yet.
+- **CPU:** any 64-bit processor (dual-core or better)
 - **RAM:** 8 GB minimum, 16 GB recommended
 - **GPU (optional):** NVIDIA graphics card with 6 GB+ VRAM and current drivers for fast
   transcription and speaker labels. Without one the app still works on the CPU (pick the `cpu`
   device and a lighter model such as `small.en`), just slower.
 - **Disk:** about 8 GB free for the full install (the speaker-label packages are most of it;
-  `-CoreOnly` needs about 3 GB), plus room for your videos, clips and exports
+  core-only needs about 3 GB), plus room for your videos, clips and exports
 - **Display:** 1366×768 or higher, 1920×1080 recommended
 - **Audio:** speakers or headphones for preview
-- **Python 3.11** (setup installs it for you if missing)
+- **Python:** 3.11 on Windows (setup can install it via `winget`); 3.11–3.13 on Linux
 - **Internet:** needed for setup, video downloads and the first Whisper / speaker model download.
   After that, transcription, cutting and exporting all work offline.
 - **Hugging Face account** (free, optional): only for speaker labels.
 
 ## Quick start
 
-You need Windows, an internet connection and Python 3.11 (the setup script can install
-Python for you via `winget` if it's missing).
+**Windows** (PowerShell or double-click `setup.bat`):
 
 ```powershell
 git clone https://github.com/Noelkd/archive-studio.git "D:\Archive Studio"
@@ -32,12 +32,22 @@ cd "D:\Archive Studio"
 .\setup.bat
 ```
 
-Or double-click **setup.bat**. It sets up everything the app needs, downloads ffmpeg,
-creates an **Archive Studio** shortcut on the Desktop and checks the install. It's safe to
-run again. Options: `-CoreOnly` skips speaker labels (saves a big download), `-NoFfmpeg`,
-`-NoShortcut`.
+**Linux:**
 
-Launch from the Desktop shortcut or `Archive Studio.bat`.
+```bash
+sudo apt install python3 python3-venv ffmpeg     # optional: setup can fetch ffmpeg itself
+git clone https://github.com/Noelkd/archive-studio.git ~/archive-studio
+cd ~/archive-studio
+./scripts/setup.sh
+```
+
+Setup sets up everything the app needs, downloads ffmpeg if it's missing, creates a launcher
+(a Desktop shortcut on Windows, an application menu entry on Linux) and checks the install. It's
+safe to run again. Options: `--core-only` / `-CoreOnly` skips speaker labels (saves a big
+download), `--no-ffmpeg` / `-NoFfmpeg`, `--no-desktop-entry` / `-NoShortcut`.
+
+Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-studio.sh`
+(Linux).
 
 ## What you can do
 
@@ -53,13 +63,13 @@ Launch from the Desktop shortcut or `Archive Studio.bat`.
 - **Timeline & Export** — drag clips into order, watch the running time, save your project,
   and export the finished video (with optional loudness normalisation and an SRT subtitle file).
 
-Clips, cards and exports are kept in a `build\` folder inside whichever archive you opened.
+Clips, cards and exports are kept in a `build/` folder inside whichever archive you opened.
 The app reopens your last archive when you start it, and shows recent archives on the
 welcome screen.
 
 ## Archives
 
-- **New archive** — creates a new folder (with a `Transcripts\` sub-folder) ready for
+- **New archive** — creates a new folder (with a `Transcripts/` sub-folder) ready for
   downloads or imports.
 - **Archive folder** — any folder of videos. Existing transcripts are picked up automatically.
 - **Single video** — work on one file; it gets transcribed on demand.
@@ -70,29 +80,35 @@ Speaker detection is optional and uses pyannote. A one-time setup is needed: acc
 on [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1),
 [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0) and
 [pyannote/embedding](https://huggingface.co/pyannote/embedding), create a read token at
-<https://huggingface.co/settings/tokens>, then run `venv\Scripts\hf.exe auth login`.
-Everything else works without this; the speaker mode just stays off.
+<https://huggingface.co/settings/tokens>, then run `venv\Scripts\hf.exe auth login` on Windows
+or `venv/bin/hf auth login` on Linux. Everything else works without this; the speaker mode just
+stays off.
 
 ## Project layout
 
 ```
-app\                      the application
+app/                      the application
   main.py                 entry point
-  archive_studio\         engine, UI pages, workers
-  assets\                 app icon
-scripts\setup.ps1         setup (venv, packages, ffmpeg, shortcut, self-check)
-setup.bat                 double-click wrapper for the setup script
+  archive_studio/         engine, UI pages, workers
+  assets/                 app icon
+scripts/setup.ps1         Windows setup (venv, packages, ffmpeg, shortcut, self-check)
+scripts/setup.sh          Linux setup (same, plus a desktop entry)
+scripts/smoke_test.py     end-to-end smoke test (used by CI)
+setup.bat                 double-click wrapper for the Windows setup
+archive-studio.sh         Linux launcher
 requirements.txt          core packages
 requirements-diarization.txt   optional speaker-label packages
-Archive Studio.bat        launcher
+Archive Studio.bat        Windows launcher
 ```
 
-Not in git: `venv\`, `ffmpeg\*.exe`, `build\`, caches, local settings — setup creates them.
+Not in git: `venv/`, `ffmpeg/ffmpeg*`, `build/`, caches, local settings — setup creates them.
 
 ## Notes for tinkerers
 
 - Config, recent archives and speaker-name suggestions live in
-  `%LOCALAPPDATA%\Archive Studio\config.json`.
-- ffmpeg is looked up in `ffmpeg\` next to the app, then `<archive>\tools\ffmpeg\`, then `PATH`.
+  `%LOCALAPPDATA%\Archive Studio\config.json` (Windows) or
+  `~/.config/Archive Studio/config.json` (Linux).
+- ffmpeg is looked up in `ffmpeg/` next to the app, then `<archive>/tools/ffmpeg/`, then `PATH`.
 - Whisper model/device is selectable per page (`medium` on GPU by default).
-- CI (`.github\workflows\ci.yml`) byte-compiles the app and imports the engine/bridge on every push.
+- CI runs the smoke test on Linux (offscreen GUI, card rendering with fallback fonts, cuts,
+  assembly) as well as compile/import checks.

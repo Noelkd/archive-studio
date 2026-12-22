@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
@@ -61,7 +60,7 @@ class CardsPage(QWidget):
         btn_make.setObjectName("primary")
         btn_make.clicked.connect(self._render)
         btn_folder = QPushButton("Open cards folder")
-        btn_folder.clicked.connect(lambda: subprocess.Popen(["explorer", br.CARDS_DIR]))
+        btn_folder.clicked.connect(lambda: br.open_folder(br.CARDS_DIR))
         btns = QHBoxLayout()
         btns.addWidget(btn_prev)
         btns.addWidget(btn_make)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import functools
 import shutil
 import subprocess
 import sys
@@ -21,11 +22,22 @@ import unicodedata
 from PIL import Image, ImageDraw, ImageFont
 
 APP_NAME = "Archive Studio"
-APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # .../tools/app
-_APP_PARENT = os.path.dirname(APP_DIR)                                    # .../tools
-_BUNDLED_FFMPEG = os.path.join(_APP_PARENT, "ffmpeg", "ffmpeg.exe")
-_BUNDLED_FFPROBE = os.path.join(_APP_PARENT, "ffmpeg", "ffprobe.exe")
-CONFIG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP_NAME)
+_IS_WIN = os.name == "nt"
+_IS_MAC = sys.platform == "darwin"
+_EXE = ".exe" if _IS_WIN else ""
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # <app>/app
+_APP_PARENT = os.path.dirname(APP_DIR)                                    # <app>
+_BUNDLED_FFMPEG = os.path.join(_APP_PARENT, "ffmpeg", "ffmpeg" + _EXE)
+_BUNDLED_FFPROBE = os.path.join(_APP_PARENT, "ffmpeg", "ffprobe" + _EXE)
+if _IS_WIN:
+    CONFIG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP_NAME)
+elif _IS_MAC:
+    CONFIG_DIR = os.path.join(os.path.expanduser("~"), "Library", "Application Support", APP_NAME)
+else:
+    CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or
+                              os.path.join(os.path.expanduser("~"), ".config"), APP_NAME)
+if os.environ.get("ARCHIVE_STUDIO_CONFIG_DIR"):          # lets tests / portable installs redirect it
+    CONFIG_DIR = os.environ["ARCHIVE_STUDIO_CONFIG_DIR"]
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 FONT_DIR = r"C:\Windows\Fonts"
 AMBER = (224, 160, 48)
@@ -43,16 +55,40 @@ _TR_LOCK = {"ok": False}
 from . import engine_core as core
 
 # CUDA libraries installed by pip into this venv's site-packages (cublas / cudnn / nvrtc) must be
-# visible to ctranslate2 (faster-whisper) - prepend their bin dirs to PATH before any model loads.
-for _sub in ("cublas", "cudnn", "cuda_nvrtc"):
-    _p = os.path.join(sys.prefix, "Lib", "site-packages", "nvidia", _sub, "bin")
-    if os.path.isdir(_p):
-        if _p not in os.environ.get("PATH", ""):
-            os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
-        try:
-            os.add_dll_directory(_p)
-        except (AttributeError, OSError):
-            pass
+# visible to ctranslate2 (faster-whisper). Windows: prepend the bin dirs to PATH + add_dll_directory.
+# Linux: preload them with RTLD_GLOBAL so dlopen finds them without LD_LIBRARY_PATH.
+def _setup_cuda_libs():
+    import site
+    try:
+        sps = site.getsitepackages()
+    except Exception:  # noqa: BLE001
+        sps = [os.path.join(sys.prefix, "Lib", "site-packages")]
+    for _sub in ("cublas", "cudnn", "cuda_nvrtc"):
+        for _sp in sps:
+            for _leaf in ("bin", "lib"):
+                _p = os.path.join(_sp, "nvidia", _sub, _leaf)
+                if not os.path.isdir(_p):
+                    continue
+                if _p not in os.environ.get("PATH", ""):
+                    os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
+                if _IS_WIN:
+                    try:
+                        os.add_dll_directory(_p)
+                    except (AttributeError, OSError):
+                        pass
+                else:
+                    import ctypes
+                    for _f in sorted(os.listdir(_p)):
+                        if ".so" not in _f:
+                            continue
+                        try:
+                            ctypes.CDLL(os.path.join(_p, _f), mode=ctypes.RTLD_GLOBAL)
+                        except OSError:
+                            pass
+
+
+if not _IS_MAC:
+    _setup_cuda_libs()
 
 _core_models: dict = {}
 
@@ -107,22 +143,40 @@ def recent_folders() -> list[str]:
 
 def _resolve_ffmpeg(root: str | None) -> tuple[str, str]:
     cfg = load_config()
+    exe = _EXE
     candidates = []
     if cfg.get("ffmpeg") and os.path.exists(cfg["ffmpeg"]):
         d = os.path.dirname(cfg["ffmpeg"])
-        candidates.append((cfg["ffmpeg"], os.path.join(d, "ffprobe.exe")))
-    if root:
-        candidates.append((os.path.join(root, "tools", "ffmpeg", "ffmpeg.exe"),
-                           os.path.join(root, "tools", "ffmpeg", "ffprobe.exe")))
+        candidates.append((cfg["ffmpeg"], os.path.join(d, "ffprobe" + exe)))
     candidates.insert(1, (_BUNDLED_FFMPEG, _BUNDLED_FFPROBE))   # the app's own bundled ffmpeg
+    if root:
+        candidates.append((os.path.join(root, "tools", "ffmpeg", "ffmpeg" + exe),
+                           os.path.join(root, "tools", "ffmpeg", "ffprobe" + exe)))
     w = shutil.which("ffmpeg")
     if w:
-        candidates.append((w, os.path.join(os.path.dirname(w), "ffprobe.exe")))
+        candidates.append((w, shutil.which("ffprobe") or
+                           os.path.join(os.path.dirname(w), "ffprobe" + exe)))
     for f, p in candidates:
         if os.path.exists(f) and os.path.exists(p):
             return f, p
-    raise RuntimeError("ffmpeg/ffprobe not found. Put ffmpeg.exe and ffprobe.exe in the app's "
-                       "ffmpeg folder (next to the app), or set 'ffmpeg' in " + CONFIG_PATH)
+    raise RuntimeError("ffmpeg/ffprobe not found. Put ffmpeg" + exe + " and ffprobe" + exe +
+                       " in the app's ffmpeg folder (next to the app), or set 'ffmpeg' in " + CONFIG_PATH)
+
+
+def open_folder(path: str | None):
+    """Show a folder in the OS file manager (Explorer / Finder / xdg-open)."""
+    if not path or not os.path.isdir(path):
+        return
+    try:
+        if _IS_WIN:
+            os.startfile(path)  # type: ignore[attr-defined]
+        elif _IS_MAC:
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ----------------------------------------------------------------------------- workspace
@@ -768,10 +822,55 @@ def library() -> list[dict]:
 
 # ----------------------------------------------------------------------------- title cards
 
-def _font(name: str, size: int, weight: str | None = None) -> ImageFont.FreeTypeFont:
-    path = os.path.join(FONT_DIR, name)
-    if not os.path.exists(path):
-        path = os.path.join(FONT_DIR, "segoeui.ttf")
+def _font_search_dirs() -> list[str]:
+    if _IS_WIN:
+        return [FONT_DIR]
+    if _IS_MAC:
+        return ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts",
+                os.path.expanduser("~/Library/Fonts")]
+    return ["/usr/share/fonts", "/usr/local/share/fonts", os.path.expanduser("~/.fonts"),
+            os.path.expanduser("~/.local/share/fonts")]
+
+
+@functools.lru_cache(maxsize=1)
+def _font_index() -> dict:
+    """basename (lower) -> path for every installed font; built once per run."""
+    idx: dict[str, str] = {}
+    for d in _font_search_dirs():
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            for f in files:
+                if f.lower().endswith((".ttf", ".otf", ".ttc")):
+                    idx.setdefault(f.lower(), os.path.join(root, f))
+    return idx
+
+
+# Bahnschrift (display) and Segoe UI (body) on Windows; on Linux/macOS fall back to whatever the
+# system has: DejaVu, Liberation, Noto, FreeSans, Ubuntu, Arial, Helvetica, SF.
+_FONT_ALIASES = {
+    "bahnschrift.ttf": ["bahnschrift.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf",
+                        "NotoSans-Regular.ttf", "NotoSansDisplay-Regular.ttf", "FreeSans.ttf",
+                        "Ubuntu-R.ttf", "Arial.ttf", "Helvetica.ttc", "SFNS.ttf", "SFNSDisplay.ttf"],
+    "segoeui.ttf": ["segoeui.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf",
+                    "NotoSans-Regular.ttf", "FreeSans.ttf", "Ubuntu-R.ttf", "Arial.ttf",
+                    "Helvetica.ttc", "SFNS.ttf"],
+}
+
+
+def _font(name: str, size: int, weight: str | None = None):
+    """Load a display/body font by preferred filename, falling back to any installed font."""
+    idx = _font_index()
+    path = None
+    for cand in _FONT_ALIASES.get(name, [name]) + [name]:
+        path = idx.get(cand.lower())
+        if path:
+            break
+    if not path:
+        try:
+            return ImageFont.load_default(size=size)   # Pillow >= 10.1
+        except TypeError:
+            return ImageFont.load_default()
     f = ImageFont.truetype(path, size)
     if weight:
         try:
@@ -1201,7 +1300,7 @@ def download_urls(urls: list[str], root: str | None = None, quality: str = "1080
 
     before = set(os.listdir(root))
     cmd = [sys.executable, "-m", "yt_dlp", "--newline", "--no-color", "--no-overwrites",
-           "--windows-filenames", "--trim-filenames", "180",
+           "--trim-filenames", "180",
            "-f", QUALITY_FORMATS.get(quality, QUALITY_FORMATS["1080"]),
            "--merge-output-format", "mp4", "--remux-video", "mp4",
            "--ffmpeg-location", os.path.dirname(FFMPEG),
@@ -1210,6 +1309,8 @@ def download_urls(urls: list[str], root: str | None = None, quality: str = "1080
            "-o", os.path.join(root, "%(title)s.%(ext)s")]
     if not playlist:
         cmd.append("--no-playlist")
+    if _IS_WIN:
+        cmd.append("--windows-filenames")
     if max_items and max_items > 0:
         cmd += ["--playlist-end", str(max_items)]
     if subtitles:

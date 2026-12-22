@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
@@ -31,7 +30,7 @@ class LibraryPage(QWidget):
         btn_refresh = QPushButton("Refresh")
         btn_refresh.clicked.connect(self.win.refresh_library)
         btn_folder = QPushButton("Open folder")
-        btn_folder.clicked.connect(lambda: subprocess.Popen(["explorer", br.CLIPS]))
+        btn_folder.clicked.connect(lambda: br.open_folder(br.CLIPS))
 
         top = QHBoxLayout()
         top.addWidget(QLabel("Library:"))

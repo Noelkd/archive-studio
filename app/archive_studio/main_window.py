@@ -379,8 +379,7 @@ class MainWindow(QMainWindow):
         self.run_task("Scanning workspace", _sources_job, self._sources_done, quiet=True)
 
     def _open_build_folder(self):
-        if br.BUILD:
-            os.startfile(br.BUILD)
+        br.open_folder(br.BUILD)
 
     def _sources_done(self, videos):
         self._sources_loaded = True
