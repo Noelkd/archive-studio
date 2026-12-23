@@ -150,9 +150,13 @@ class DownloadPage(QWidget):
                                self._catalogued, br.ROOT, ch_urls, tabs)
 
     def _catalogued(self, res: dict):
-        msg = (f"Cache created: {res.get('listed', 0)} video(s) on the channel loaded into the project as "
-               f"placeholders ({res.get('added', 0)} new, {res.get('updated', 0)} refreshed) · nothing "
-               f"downloaded. Pick what to download on Videos & Transcripts.")
+        if res.get("listed", 0) == 0:
+            msg = (f"No videos found on the ticked tab(s) for {', '.join(res.get('channels') or ['the channel'])} — "
+                   f"the channel is saved; tick other tabs (e.g. Videos) and try again.")
+        else:
+            msg = (f"Cache created: {res.get('listed', 0)} video(s) on the channel loaded into the project as "
+                   f"placeholders ({res.get('added', 0)} new, {res.get('updated', 0)} refreshed) · nothing "
+                   f"downloaded. Pick what to download on Videos & Transcripts.")
         self.win.log(msg)
         self.win.status_msg(msg)
         self.lbl_cur.setText(msg)
@@ -207,9 +211,8 @@ class DownloadPage(QWidget):
                                  + names + " — tick what to cache:")
         if not self._chan_shown:                  # first detection: preselect from the URL or the last choice;
             #                                       afterwards the user's ticks are left alone
-            explicit = [c["tab"] for c in chans if c.get("tab")]
-            tabs = sorted(set(explicit)) if explicit else br.settings()["dl_tabs"]
-            self._apply_tab_checks(tabs or ["videos"])
+            tabs = br.channel_default_tabs(chans, br.settings()["dl_tabs"])
+            self._apply_tab_checks(tabs)
             self._chan_shown = True
         self.channel_box.setVisible(True)
 

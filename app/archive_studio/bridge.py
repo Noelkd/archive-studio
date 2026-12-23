@@ -2623,6 +2623,8 @@ def yt_list_channel_videos(channel_base: str, tabs: list[str] | None = None, log
     out: list[dict] = []
     seen: set[str] = set()
     last_err = ""
+    hard_error = False                   # a tab that yt-dlp could not list at all (e.g. channel 404)
+    clean_empty = False                  # a tab that listed fine but simply has no videos
     for u in urls:                       # one flat JSON listing per tab (newest uploads first)
         cmd = [sys.executable, "-m", "yt_dlp", "--flat-playlist", "--ignore-errors", "--no-warnings",
                "--dump-single-json"]
@@ -2642,12 +2644,22 @@ def yt_list_channel_videos(channel_base: str, tabs: list[str] | None = None, log
             except (ValueError, TypeError):
                 parsed = False
         if not parsed:
-            err = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()
+            err = [l for l in (p.stderr or "").strip().splitlines() if l.strip()]                 or [l for l in (p.stdout or "").strip().splitlines() if l.strip()]
             last_err = err[-1][:300] if err else f"yt-dlp exited with code {p.returncode}"
+            hard_error = True
             log(f"  ✗ could not list {u}: {last_err}")
             continue
-        if not isinstance(doc, dict):        # a literal "null": this tab has nothing on it
-            log(f"  (no videos on {u})")
+        if not isinstance(doc, dict):        # a literal "null" output
+            err_tail = (p.stderr or "").strip()
+            if p.returncode != 0 or "ERROR" in err_tail:
+                # yt-dlp failed on this tab (bad handle, HTTP error...) — remember why
+                lines = [l for l in err_tail.splitlines() if l.strip()]
+                last_err = lines[-1][:300] if lines else f"yt-dlp exited with code {p.returncode}"
+                hard_error = True
+                log(f"  ✗ could not list {u}: {last_err}")
+            else:
+                clean_empty = True
+                log(f"  (no videos on {u})")
             continue
         entries = doc.get("entries")
         if entries is None and doc.get("id"):
@@ -2667,8 +2679,10 @@ def yt_list_channel_videos(channel_base: str, tabs: list[str] | None = None, log
             out.append({"id": vid, "title": (e.get("title") or vid).strip(),
                         "url": f"https://www.youtube.com/watch?v={vid}", "duration": dur})
     if not out:
-        raise RuntimeError(f"Could not list the channel ({', '.join(tabs)}): "
-                           f"{last_err or 'no videos found on the selected tab(s)'}")
+        if hard_error and not clean_empty:
+            raise RuntimeError(f"Could not list the channel ({', '.join(tabs)}): {last_err}")
+        log(f"No videos found on {channel_base} ({', '.join(YT_TAB_LABELS[t] for t in tabs)}).")
+        return []                           # genuinely empty tab(s) — not an error
     log(f"Listed {len(out)} video(s) from {channel_base} ({', '.join(YT_TAB_LABELS[t] for t in tabs)}).")
     return out
 
@@ -2724,8 +2738,14 @@ def catalogue_add_channels(root: str | None, channel_urls: list[str], channel_ta
     ts = time.strftime("%Y-%m-%dT%H:%M:%S")
     listed = added = updated = 0
     names: list[str] = []
+    empty_tabs: list[str] = []
     for info, tabs in jobs:
         vids = yt_list_channel_videos(info["base"], tabs, log)
+        if not vids:
+            empty_tabs.extend(tabs)
+            log(f"No videos on {info['name']} for the ticked tab(s) "
+                f"({', '.join(YT_TAB_LABELS[t] for t in tabs)}) — the channel is saved anyway; "
+                f"tick other tabs (e.g. Videos) when creating it, or press “Refresh channel” later.")
         listed += len(vids)
         a, u = _catalogue_merge(doc, vids, info["name"], tabs, ts)
         added += a
@@ -2737,12 +2757,33 @@ def catalogue_add_channels(root: str | None, channel_urls: list[str], channel_ta
         else:
             ch.update({"name": info["name"], "tabs": tabs, "refreshed": ts})
         save_catalogue(doc, root)
-    doc["entries"].sort(key=lambda e: 0)          # keep insertion order
     save_catalogue(doc, root)
     pending = len(catalogue_pending(root))
-    log(f"Catalogue: {len(doc['entries'])} video(s) listed across {len(doc['channels'])} channel(s) — "
-        f"{added} new placeholder(s), {updated} refreshed, {pending} not downloaded yet. Nothing was downloaded.")
-    return {"listed": listed, "added": added, "updated": updated, "pending": pending, "channels": names}
+    if listed == 0:
+        log(f"Catalogue: no videos found on the ticked tab(s) for {', '.join(names)} — nothing to add "
+            f"(channel saved). Nothing was downloaded.")
+    else:
+        log(f"Catalogue: {len(doc['entries'])} video(s) listed across {len(doc['channels'])} channel(s) — "
+            f"{added} new placeholder(s), {updated} refreshed, {pending} not downloaded yet. Nothing was downloaded.")
+    return {"listed": listed, "added": added, "updated": updated, "pending": pending, "channels": names,
+            "empty_tabs": empty_tabs, "empty": listed == 0}
+
+
+def channel_default_tabs(chans: list[dict], remembered: list[str] | None) -> list[str]:
+    """Which channel tabs to tick by default for the detected channel link(s).
+
+    An explicit tab in the link (/shorts, /streams…) preselects just that tab. A plain channel link
+    uses the last remembered choice if it includes Videos, otherwise Videos — so a remembered
+    Shorts/Live-only choice (or a tab that turned out empty) never makes a fresh channel paste
+    default to an empty tab.
+    """
+    explicit = [c["tab"] for c in chans if c.get("tab")]
+    if explicit:
+        return sorted(set(explicit))
+    rem = [t for t in (remembered or []) if t in YT_CHANNEL_TABS]
+    if "videos" not in rem:
+        rem = ["videos"]
+    return rem
 
 
 def catalogue_refresh(root: str | None = None, log=None) -> dict:
@@ -2760,6 +2801,9 @@ def catalogue_refresh(root: str | None = None, log=None) -> dict:
     for ch in doc["channels"]:
         before = {e["id"] for e in doc["entries"]}
         vids = yt_list_channel_videos(ch["url"], ch.get("tabs") or ["videos"], log)
+        if not vids:
+            log(f"No videos on {ch.get('name') or ch['url']} for the saved tab(s) "
+                f"({', '.join(YT_TAB_LABELS[t] for t in (ch.get('tabs') or ['videos']))}).")
         listed += len(vids)
         a, u = _catalogue_merge(doc, vids, ch.get("name") or ch["url"], ch.get("tabs") or ["videos"], ts)
         added += a

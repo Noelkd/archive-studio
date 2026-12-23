@@ -291,9 +291,8 @@ class NewArchiveDialog(QDialog):
                 self.lbl_channel.setText(f"YouTube channel: {names} — tick what to cache:")
                 if not self._ch_shown:        # first detection: preselect from the URL or last choice;
                     #                           afterwards the user's ticks are left alone
-                    explicit = [c["tab"] for c in self._detected_channels() if c.get("tab")]
-                    tabs = sorted(set(explicit)) if explicit else br.settings()["dl_tabs"]
-                    self._apply_tab_checks(tabs or ["videos"])
+                    tabs = br.channel_default_tabs(self._detected_channels(), br.settings()["dl_tabs"])
+                    self._apply_tab_checks(tabs)
                     self._ch_shown = True
                 box.setVisible(True)
         if payload:
@@ -743,9 +742,14 @@ class MainWindow(QMainWindow):
                               self._imported_from_folder, files, br.ROOT)
 
     def _catalogued_from_new(self, res: dict):
-        msg = (f"Cache created: {res.get('listed', 0)} video(s) on the channel loaded into the project as "
-               f"placeholders ({res.get('added', 0)} new) — nothing downloaded. Pick what to download on "
-               f"Videos & Transcripts.")
+        if res.get("listed", 0) == 0:
+            msg = (f"No videos found on the ticked tab(s) for {', '.join(res.get('channels') or ['the channel'])} — "
+                   f"the channel is saved in the cache. Create it again (Overwrite archive) with other tabs ticked, "
+                   f"e.g. Videos.")
+        else:
+            msg = (f"Cache created: {res.get('listed', 0)} video(s) on the channel loaded into the project as "
+                   f"placeholders ({res.get('added', 0)} new) — nothing downloaded. Pick what to download on "
+                   f"Videos & Transcripts.")
         self.append_log(msg)
         self.status_label.setText(msg)
         self.goto_page(self.videos_page)

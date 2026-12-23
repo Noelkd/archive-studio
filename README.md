@@ -56,7 +56,9 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   Paste a YouTube channel link (`@handle`, `/channel/…`, `/c/…`, `/user/…`) and the window
   offers channel options right under the URL box: **Videos**, **Shorts**, **Live streams**
   and **Playlists** — each ticked tab is downloaded as a whole listing (a pasted `/shorts`
-  link preselects only Shorts, otherwise your last choice is remembered). For a channel you
+  link preselects only Shorts; a plain channel link starts from your last choice if it
+  includes Videos, otherwise Videos). A ticked tab with no videos is not an error — nothing
+  is added, the channel is still saved, and the log tells you to tick other tabs. For a channel you
   then choose **Create cache** — loads every video on the channel into the project as a
   placeholder record, nothing downloaded — or **Download everything now**.
 - **New archive…** has a **Target** list (services live in `app/archive_studio/targets.py` —
