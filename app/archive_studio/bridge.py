@@ -1750,23 +1750,29 @@ YT_CHANNEL_TABS = ["videos", "shorts", "streams", "playlists"]
 YT_TAB_LABELS = {"videos": "Videos", "shorts": "Shorts", "streams": "Live streams", "playlists": "Playlists"}
 
 _YT_CHANNEL_RE = re.compile(
-    r"^(?:https?://)?(?:www\.|m\.)?youtube\.com/"
+    r"(?:https?://)?(?:www\.|m\.)?youtube\.com/"
     r"(@[A-Za-z0-9._-]+|channel/[A-Za-z0-9_-]+|c/[A-Za-z0-9._-]+|user/[A-Za-z0-9._-]+)"
-    r"(?:/(videos|shorts|streams|live|playlists|featured|about))?(?:[/?#].*)?$", re.I)
+    r"(?:/(videos|shorts|streams|live|playlists|featured|about))?(?![A-Za-z0-9._-])", re.I)
+_YT_HANDLE_ONLY = re.compile(r"^@[A-Za-z0-9._-]{3,}$")
 
 
 def youtube_channel_info(url: str) -> dict | None:
-    """If `url` points at a YouTube channel (root or tab), return {'base', 'name', 'tab'}.
+    """If `url` (or a line containing a channel link) points at a YouTube channel, return
+    {'base', 'name', 'tab'}.
 
     Accepts youtube.com/@handle, /channel/UC…, /c/…, /user/… with an optional tab
-    (/videos, /shorts, /streams or /live → 'streams', /playlists). Video/playlist URLs and
-    other sites return None.
+    (/videos, /shorts, /streams or /live → 'streams', /playlists) — also when the link is
+    surrounded by other text (e.g. "Some Channel - YouTube https://youtube.com/@handle") or when
+    only an @handle is pasted. Video/playlist URLs and other sites return None.
     """
-    u = (url or "").strip()
-    m = _YT_CHANNEL_RE.match(u)
+    u = (url or "").strip().strip('<>"\'')
+    m = _YT_CHANNEL_RE.search(u)
     if not m:
+        if _YT_HANDLE_ONLY.match(u):                      # just "@handle" pasted on its own
+            seg = u.rstrip(".")
+            return {"base": f"https://www.youtube.com/{seg}", "name": seg, "tab": None}
         return None
-    seg, tab = m.group(1), (m.group(2) or "").lower() or None
+    seg, tab = m.group(1).rstrip("."), (m.group(2) or "").lower() or None
     if tab in ("featured", "about"):
         tab = None
     if tab == "live":
