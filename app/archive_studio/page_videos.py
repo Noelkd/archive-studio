@@ -472,7 +472,8 @@ class VideosPage(QWidget):
         btn_send.clicked.connect(self._send)
 
         self.btn_transcribe = QPushButton("Transcribe selected")
-        self.btn_transcribe.setToolTip("Transcribe the selected video(s) — Ctrl/Shift-click rows to pick several")
+        self.btn_transcribe.setToolTip("Transcribe the selected video(s) — Ctrl/Shift-click rows to pick several. "
+                                       "Channel placeholders (“not downloaded”) in the selection are skipped.")
         self.btn_transcribe.clicked.connect(self._transcribe)
         self.btn_missing = QPushButton("Transcribe all missing")
         self.btn_missing.setToolTip("Transcribe every video in this archive that has no transcript yet")
@@ -688,15 +689,22 @@ class VideosPage(QWidget):
         self._show_transcript(v)
 
     def _apply_pending_state(self, v: dict):
-        """A not-downloaded placeholder has no media: lock the editing/transcription controls."""
+        """A not-downloaded placeholder has no media: lock the current-row editing controls.
+
+        The Transcribe / Re-transcribe / Transcribe with… buttons follow the WHOLE selection: they
+        are enabled when at least one selected row is a real (downloaded) video, even if the
+        current row is a placeholder — placeholders in the selection are skipped when it runs.
+        (Transcript buttons — Add speaker labels / Edit text / Versions — are handled by
+        _show_transcript for the current row. The Stop button belongs to the running job and is
+        never changed here.)
+        """
         pend = bool(v.get("pending"))
         self._pending_current = pend
-        for w in (self.btn_transcribe, self.btn_retr, self.btn_with, self.btn_names, self.btn_edit,
-                  self.btn_versions, self.btn_cut, self.ed_name, self.sp_t0, self.sp_t1, self.b_in,
-                  self.b_out):
+        for w in (self.btn_cut, self.ed_name, self.sp_t0, self.sp_t1, self.b_in, self.b_out):
             w.setEnabled(not pend)
-        if pend:
-            self.btn_stop_tr.setEnabled(False)
+        has_real = any(not x.get("pending") for x in self.selected_videos())
+        for w in (self.btn_transcribe, self.btn_retr, self.btn_with):
+            w.setEnabled(has_real)
         self.btn_dl.setEnabled(pend)
         self._update_catalogue_buttons()
 
@@ -1224,6 +1232,8 @@ class VideosPage(QWidget):
             else:
                 QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
+        if len(sel) > len(vids):
+            self.win.log(f"{len(sel) - len(vids)} selected placeholder(s) skipped — download them before transcribing.")
         speakers, model, device, summary, note = self._tr_plan()
         if note:
             self.win.log(note)
@@ -1272,6 +1282,8 @@ class VideosPage(QWidget):
             else:
                 QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
+        if len(sel) > len(vids):
+            self.win.log(f"{len(sel) - len(vids)} selected placeholder(s) skipped — download them before transcribing.")
         speakers, model, device, summary, note = self._tr_plan()
         if note:
             self.win.log(note)
@@ -1319,6 +1331,8 @@ class VideosPage(QWidget):
             else:
                 QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
+        if len(sel) > len(vids):
+            self.win.log(f"{len(sel) - len(vids)} selected placeholder(s) skipped — download them before transcribing.")
         dlg = TranscribeWithDialog(self, len(vids))
         if dlg.exec() != QDialog.Accepted:
             return
