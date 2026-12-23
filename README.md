@@ -53,6 +53,10 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
 
 - **Import & Download** — create a new archive, download videos from YouTube (playlists and
   channels too) or other sites, or import files from your PC. Subtitles become transcripts.
+  Paste a YouTube channel link (`@handle`, `/channel/…`, `/c/…`, `/user/…`) and the window
+  offers channel options right under the URL box: **Videos**, **Shorts**, **Live streams**
+  and **Playlists** — each ticked tab is downloaded as a whole listing (a pasted `/shorts`
+  link preselects only Shorts, otherwise your last choice is remembered).
 - **Videos & Transcripts** — browse your videos, transcribe one or many, label speakers and
   give them names, read and search transcripts, preview a video and cut a range. Click any
   paragraph in a transcript and the preview jumps to that moment and plays — and as the video

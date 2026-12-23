@@ -183,6 +183,7 @@ SETTINGS_DEFAULTS = {
     "vad_min_silence_ms": 2000, "vad_speech_pad_ms": 400, "vad_max_speech_s": 0.0,
     # import & download
     "dl_quality": "1080", "dl_max": 0, "dl_playlist": True, "dl_subs": True, "auto_transcribe": False,
+    "dl_tabs": ["videos"],
     # editing defaults
     "edit_treat": "auto", "edit_flip": False, "edit_add_timeline": True, "verify_clips": True,
     # title cards
@@ -243,7 +244,8 @@ def settings() -> dict:
     out["vad_speech_pad_ms"] = min(2000, max(0, out["vad_speech_pad_ms"]))
     out["vad_max_speech_s"] = min(300.0, max(0.0, out["vad_max_speech_s"]))
     out["corrections"] = [[str(p[0]), str(p[1])] for p in out["corrections"]
-                          if isinstance(p, (list, tuple)) and len(p) == 2 and str(p[0]).strip()]
+                      if isinstance(p, (list, tuple)) and len(p) == 2 and str(p[0]).strip()]
+    out["dl_tabs"] = [t for t in out["dl_tabs"] if t in YT_CHANNEL_TABS] or ["videos"]
     return out
 
 
@@ -1744,14 +1746,61 @@ QUALITY_FORMATS = {
 }
 
 
+YT_CHANNEL_TABS = ["videos", "shorts", "streams", "playlists"]
+YT_TAB_LABELS = {"videos": "Videos", "shorts": "Shorts", "streams": "Live streams", "playlists": "Playlists"}
+
+_YT_CHANNEL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.|m\.)?youtube\.com/"
+    r"(@[A-Za-z0-9._-]+|channel/[A-Za-z0-9_-]+|c/[A-Za-z0-9._-]+|user/[A-Za-z0-9._-]+)"
+    r"(?:/(videos|shorts|streams|live|playlists|featured|about))?(?:[/?#].*)?$", re.I)
+
+
+def youtube_channel_info(url: str) -> dict | None:
+    """If `url` points at a YouTube channel (root or tab), return {'base', 'name', 'tab'}.
+
+    Accepts youtube.com/@handle, /channel/UC…, /c/…, /user/… with an optional tab
+    (/videos, /shorts, /streams or /live → 'streams', /playlists). Video/playlist URLs and
+    other sites return None.
+    """
+    u = (url or "").strip()
+    m = _YT_CHANNEL_RE.match(u)
+    if not m:
+        return None
+    seg, tab = m.group(1), (m.group(2) or "").lower() or None
+    if tab in ("featured", "about"):
+        tab = None
+    if tab == "live":
+        tab = "streams"
+    name = seg.split("/", 1)[1] if ("/" in seg and not seg.startswith("@")) else seg
+    return {"base": f"https://www.youtube.com/{seg}", "name": name, "tab": tab}
+
+
+def expand_channel_urls(urls: list[str], channel_tabs: list[str] | None) -> tuple[list[str], list[str]]:
+    """Expand YouTube channel URLs into their chosen tab URLs (/videos, /shorts, /streams, /playlists)."""
+    tabs = [t for t in YT_CHANNEL_TABS if t in (channel_tabs or [])]
+    out, notes = [], []
+    for u in urls:
+        info = youtube_channel_info(u)
+        if info and tabs:
+            for t in tabs:
+                out.append(f"{info['base']}/{t}")
+            notes.append(f"YouTube channel {info['name']}: downloading  " + ", ".join(YT_TAB_LABELS[t] for t in tabs)
+                         + ("  (" + f"{len(tabs)} tab URL(s))" if len(tabs) > 1 else ""))
+        else:
+            out.append(u)
+    return out, notes
+
+
 def download_urls(urls: list[str], root: str | None = None, quality: str = "1080",
                   subtitles: bool = True, playlist: bool = True, max_items: int = 0,
                   transcribe: bool = False, model: str = "medium", device: str = "cuda",
-                  log=None, progress=None) -> dict:
+                  channel_tabs: list[str] | None = None, log=None, progress=None) -> dict:
     """Download videos from YouTube / Vimeo / X / TikTok / direct links into the archive root.
 
     Uses yt-dlp (handles YouTube, playlists, channels and 1000+ other sites + plain file URLs).
     With `subtitles`, caption files are fetched and converted to Transcripts/<title>.txt.
+    YouTube channel URLs are expanded to the ticks in `channel_tabs` (videos / shorts / streams /
+    playlists); when a channel is expanded the playlist flag is forced on so whole tabs download.
     """
     global _DL_PROC, _DL_CANCEL
     log = log or (lambda s: None)
@@ -1764,6 +1813,13 @@ def download_urls(urls: list[str], root: str | None = None, quality: str = "1080
         raise RuntimeError("Paste at least one URL.")
     if ytdlp_version() is None:
         raise RuntimeError("yt-dlp is not installed in this environment (pip install yt-dlp).")
+    raw_urls = list(urls)
+    urls, chan_notes = expand_channel_urls(raw_urls, channel_tabs)
+    if chan_notes:
+        for n in chan_notes:
+            log(n)
+        log("Expanded URL(s): " + " | ".join(u[:100] for u in urls))
+        playlist = True                          # channel tabs are listings - always take the whole tab
 
     before = set(os.listdir(root))
     cmd = [sys.executable, "-m", "yt_dlp", "--newline", "--no-color", "--no-overwrites",

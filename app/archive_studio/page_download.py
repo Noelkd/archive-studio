@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QFileDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (QCheckBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget)
 
 from . import bridge as br
@@ -42,6 +42,42 @@ class DownloadPage(QWidget):
             "https://www.youtube.com/@channelname/videos\n"
             "https://vimeo.com/…")
         self.ed_urls.setFixedHeight(170)
+        self.ed_urls.textChanged.connect(self._queue_channel_detect)
+
+        # ---- YouTube channel options: shown only while the box contains a channel URL ----
+        self.channel_box = QGroupBox("YouTube channel detected — what should be downloaded?")
+        ch_lay = QVBoxLayout(self.channel_box)
+        ch_lay.setContentsMargins(10, 8, 10, 8)
+        self.lbl_channel = QLabel("")
+        self.lbl_channel.setWordWrap(True)
+        self.lbl_channel.setStyleSheet("color:#d8c08a;")
+        ch_lay.addWidget(self.lbl_channel)
+        ch_row = QHBoxLayout()
+        self.chk_tabs: dict[str, QCheckBox] = {}
+        for key, tip in (
+                ("videos", "The channel's Videos tab — /videos (regular uploads)"),
+                ("shorts", "The channel's Shorts tab — /shorts"),
+                ("streams", "Past live streams — /streams (also what a /live link points at)"),
+                ("playlists", "Every playlist on the channel — /playlists (downloads all videos in each "
+                              "playlist; videos can repeat across playlists)")):
+            cb = QCheckBox(br.YT_TAB_LABELS[key])
+            cb.setToolTip(tip)
+            cb.toggled.connect(self._queue_channel_detect)
+            self.chk_tabs[key] = cb
+            ch_row.addWidget(cb)
+        ch_row.addStretch()
+        ch_lay.addLayout(ch_row)
+        ch_note = QLabel("Each ticked tab is downloaded as a whole listing into this archive. A pasted tab "
+                         "link (…/shorts) preselects that tab; otherwise your last choice is remembered. "
+                         "Quality / subtitles / limit: Settings → Import & Download.")
+        ch_note.setWordWrap(True)
+        ch_note.setStyleSheet("color:#888; font-size:8.5pt;")
+        ch_lay.addWidget(ch_note)
+        self.channel_box.setVisible(False)
+        self._chan_timer = QTimer(self)
+        self._chan_timer.setSingleShot(True)
+        self._chan_timer.setInterval(350)
+        self._chan_timer.timeout.connect(self._detect_channels)
 
         self.btn_download = QPushButton("Download")
         self.btn_download.setObjectName("primary")
@@ -81,6 +117,7 @@ class DownloadPage(QWidget):
         bl = QVBoxLayout(box)
         bl.setContentsMargins(10, 8, 10, 10)
         bl.addWidget(self.ed_urls)
+        bl.addWidget(self.channel_box)
         bl.addLayout(brow)
         bl.addWidget(self.progress)
         bl.addWidget(self.lbl_cur)
@@ -113,6 +150,45 @@ class DownloadPage(QWidget):
             parts.append("ETA " + str(d["eta"]))
         self.lbl_cur.setText("   ·   ".join(p for p in parts if p))
 
+    # ---------------------------------------------------------------- YouTube channel detection
+    def _queue_channel_detect(self):
+        if hasattr(self, "_chan_timer"):
+            self._chan_timer.start()
+
+    def _detected_channels(self) -> list[dict]:
+        urls = [u.strip() for u in self.ed_urls.toPlainText().splitlines()
+                if u.strip() and not u.strip().startswith("#")]
+        return [info for info in (br.youtube_channel_info(u) for u in urls) if info]
+
+    def _apply_tab_checks(self, tabs):
+        with_block = True
+        for key, cb in self.chk_tabs.items():
+            try:
+                cb.blockSignals(with_block)
+            except TypeError:
+                pass
+            cb.setChecked(key in tabs)
+            cb.blockSignals(False)
+
+    def _selected_tabs(self) -> list[str]:
+        return [t for t in br.YT_CHANNEL_TABS if self.chk_tabs[t].isChecked()]
+
+    def _detect_channels(self):
+        """Show / hide the channel-tab options; preselect tabs from the URL or the last choice."""
+        chans = self._detected_channels()
+        if not chans:
+            self.channel_box.setVisible(False)
+            return
+        was_visible = self.channel_box.isVisible()
+        names = ", ".join(c["name"] for c in chans[:4]) + (f" (+{len(chans) - 4} more)" if len(chans) > 4 else "")
+        self.lbl_channel.setText(("YouTube channels: " if len(chans) > 1 else "YouTube channel: ")
+                                 + names + " — tick what to download:")
+        if not was_visible:                       # first detection: preselect from the URL or the last choice
+            explicit = [c["tab"] for c in chans if c.get("tab")]
+            tabs = sorted(set(explicit)) if explicit else br.settings()["dl_tabs"]
+            self._apply_tab_checks(tabs or ["videos"])
+            self.channel_box.setVisible(True)
+
     # ---------------------------------------------------------------- actions
     def _download(self):
         if not br.ROOT:
@@ -123,6 +199,15 @@ class DownloadPage(QWidget):
             QMessageBox.information(self, "No URL", "Paste at least one URL.")
             return
         st = br.settings()
+        channel_tabs = None
+        if self._detected_channels():
+            channel_tabs = self._selected_tabs()
+            if not channel_tabs:
+                QMessageBox.information(self, "No channel tabs",
+                                        "Tick at least one of Videos, Shorts, Live streams or Playlists for "
+                                        "the YouTube channel link.")
+                return
+            br.save_settings({"dl_tabs": channel_tabs})     # remember the choice for next time
         if st["auto_transcribe"]:
             self.win.append_log("Note: transcription of downloaded videos runs after each download finishes.")
         self.progress.setValue(0)
@@ -130,7 +215,7 @@ class DownloadPage(QWidget):
         ok = self.win.run_task(
             "Downloading", br.download_urls, self._done, urls, br.ROOT,
             st["dl_quality"], st["dl_subs"], st["dl_playlist"], st["dl_max"],
-            st["auto_transcribe"], st["whisper_model"], st["whisper_device"],
+            st["auto_transcribe"], st["whisper_model"], st["whisper_device"], channel_tabs,
             on_progress=self._on_progress)
         if ok:
             self.btn_stop.setEnabled(True)
