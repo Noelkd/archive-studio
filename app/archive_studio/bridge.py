@@ -2566,3 +2566,275 @@ def transcribe_with_options(videos: list[dict], overrides: dict, speakers: bool 
         s = settings()
         return transcribe_many(videos, s["whisper_model"], s["whisper_device"], speakers, log, progress,
                                force, num_speakers)
+
+
+# ----------------------------------------------------------------------------- channel catalogue
+# A "catalogue" lists every video on a YouTube channel as placeholder records (no media), stored in
+# build/studio/catalogue.json. Placeholders show up in the video list; any of them can be downloaded
+# later, and the listing can be refreshed for new uploads without downloading anything.
+
+def _catalogue_path() -> str | None:
+    return os.path.join(STUDIO, "catalogue.json") if STUDIO else None
+
+
+def read_catalogue(root: str | None = None) -> dict:
+    """The archive's channel catalogue: {"channels": [...], "entries": [...]}."""
+    p = _catalogue_path()
+    doc = read_json(p, {}) if p else {}
+    if not isinstance(doc, dict):
+        doc = {}
+    doc.setdefault("channels", [])
+    doc.setdefault("entries", [])
+    return doc
+
+
+def save_catalogue(doc: dict, root: str | None = None) -> None:
+    p = _catalogue_path()
+    if p:
+        write_json(p, doc)
+
+
+def yt_list_channel_videos(channel_base: str, tabs: list[str] | None = None, log=None) -> list[dict]:
+    """List a YouTube channel's tab(s) with yt-dlp --flat-playlist — titles/ids only, no media."""
+    log = log or (lambda s: None)
+    tabs = [t for t in YT_CHANNEL_TABS if t in (tabs or [])] or ["videos"]
+    urls = [f"{channel_base}/{t}" for t in tabs]
+    if ytdlp_version() is None:
+        raise RuntimeError("yt-dlp is not installed in this environment (pip install yt-dlp).")
+    out: list[dict] = []
+    seen: set[str] = set()
+    last_err = ""
+    for u in urls:                       # one flat JSON listing per tab (newest uploads first)
+        cmd = [sys.executable, "-m", "yt_dlp", "--flat-playlist", "--ignore-errors", "--no-warnings",
+               "--dump-single-json"]
+        if _IS_WIN:
+            cmd.append("--windows-filenames")
+        cmd.append(u)
+        log("Listing channel (no downloads): " + u)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800,
+                           encoding="utf-8", errors="replace", **_hidden())
+        raw = (p.stdout or "").strip()
+        doc = None
+        parsed = False
+        if raw:
+            try:
+                doc = json.loads(raw)
+                parsed = True
+            except (ValueError, TypeError):
+                parsed = False
+        if not parsed:
+            err = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()
+            last_err = err[-1][:300] if err else f"yt-dlp exited with code {p.returncode}"
+            log(f"  ✗ could not list {u}: {last_err}")
+            continue
+        if not isinstance(doc, dict):        # a literal "null": this tab has nothing on it
+            log(f"  (no videos on {u})")
+            continue
+        entries = doc.get("entries")
+        if entries is None and doc.get("id"):
+            entries = [doc]
+        for e in (entries or []):
+            if not isinstance(e, dict):
+                continue
+            vid = str(e.get("id") or "").strip()
+            if not vid or len(vid) > 32 or not re.fullmatch(r"[A-Za-z0-9_-]+", vid) or vid in seen:
+                continue
+            seen.add(vid)
+            dur = e.get("duration")
+            try:
+                dur = float(dur) if dur is not None else None
+            except (TypeError, ValueError):
+                dur = None
+            out.append({"id": vid, "title": (e.get("title") or vid).strip(),
+                        "url": f"https://www.youtube.com/watch?v={vid}", "duration": dur})
+    if not out:
+        raise RuntimeError(f"Could not list the channel ({', '.join(tabs)}): "
+                           f"{last_err or 'no videos found on the selected tab(s)'}")
+    log(f"Listed {len(out)} video(s) from {channel_base} ({', '.join(YT_TAB_LABELS[t] for t in tabs)}).")
+    return out
+
+
+def _catalogue_merge(doc: dict, vids: list[dict], ch_name: str, tabs: list[str], ts: str) -> tuple[int, int]:
+    """Merge listed videos into the catalogue (new ones become pending). Returns (added, updated)."""
+    existing = {e["id"]: e for e in doc["entries"]}
+    added = updated = 0
+    for v in vids:
+        e = existing.get(v["id"])
+        if e is None:
+            e = {"id": v["id"], "title": v.get("title") or v["id"], "url": v.get("url"), "channel": ch_name,
+                 "duration": v.get("duration"), "tabs": list(tabs), "status": "pending", "file": None,
+                 "added": ts}
+            doc["entries"].append(e)
+            existing[v["id"]] = e
+            added += 1
+        else:
+            if not e.get("file"):
+                changed = False
+                for k, val in (("title", v.get("title")), ("duration", v.get("duration")), ("channel", ch_name),
+                               ("url", v.get("url"))):
+                    if val and e.get(k) != val:
+                        e[k] = val
+                        changed = True
+                if changed:
+                    updated += 1
+    return added, updated
+
+
+def _catalogue_jobs(channel_urls: list[str], channel_tabs: list[str] | None) -> list[tuple[dict, list[str]]]:
+    jobs = []
+    for u in channel_urls:
+        info = youtube_channel_info(u)
+        if not info:
+            continue
+        tabs = [t for t in YT_CHANNEL_TABS if t in (channel_tabs or [])]
+        if not tabs:
+            tabs = [info["tab"]] if info["tab"] else ["videos"]
+        jobs.append((info, tabs))
+    return jobs
+
+
+def catalogue_add_channels(root: str | None, channel_urls: list[str], channel_tabs: list[str] | None = None,
+                           log=None) -> dict:
+    """Catalogue YouTube channel(s): list every video and store placeholder records — nothing is downloaded."""
+    log = log or (lambda s: None)
+    root = root or ROOT
+    jobs = _catalogue_jobs(channel_urls, channel_tabs)
+    if not jobs:
+        raise RuntimeError("No YouTube channel URL found to catalogue.")
+    doc = read_catalogue(root)
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+    listed = added = updated = 0
+    names: list[str] = []
+    for info, tabs in jobs:
+        vids = yt_list_channel_videos(info["base"], tabs, log)
+        listed += len(vids)
+        a, u = _catalogue_merge(doc, vids, info["name"], tabs, ts)
+        added += a
+        updated += u
+        names.append(info["name"])
+        ch = next((c for c in doc["channels"] if c.get("url") == info["base"]), None)
+        if ch is None:
+            doc["channels"].append({"url": info["base"], "name": info["name"], "tabs": tabs, "refreshed": ts})
+        else:
+            ch.update({"name": info["name"], "tabs": tabs, "refreshed": ts})
+        save_catalogue(doc, root)
+    doc["entries"].sort(key=lambda e: 0)          # keep insertion order
+    save_catalogue(doc, root)
+    pending = len(catalogue_pending(root))
+    log(f"Catalogue: {len(doc['entries'])} video(s) listed across {len(doc['channels'])} channel(s) — "
+        f"{added} new placeholder(s), {updated} refreshed, {pending} not downloaded yet. Nothing was downloaded.")
+    return {"listed": listed, "added": added, "updated": updated, "pending": pending, "channels": names}
+
+
+def catalogue_refresh(root: str | None = None, log=None) -> dict:
+    """Re-list the saved channel(s) and add newly uploaded videos as placeholders — no downloads."""
+    log = log or (lambda s: None)
+    root = root or ROOT
+    doc = read_catalogue(root)
+    if not doc["channels"]:
+        raise RuntimeError("This archive has no channel catalogue yet — paste a YouTube channel link on "
+                           "Import & Download and choose “Catalogue channel”.")
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+    listed = added = updated = 0
+    new_titles: list[str] = []
+    names: list[str] = []
+    for ch in doc["channels"]:
+        before = {e["id"] for e in doc["entries"]}
+        vids = yt_list_channel_videos(ch["url"], ch.get("tabs") or ["videos"], log)
+        listed += len(vids)
+        a, u = _catalogue_merge(doc, vids, ch.get("name") or ch["url"], ch.get("tabs") or ["videos"], ts)
+        added += a
+        updated += u
+        for e in doc["entries"]:
+            if e["id"] not in before:
+                new_titles.append(e.get("title") or e["id"])
+        ch["refreshed"] = ts
+        names.append(ch.get("name") or ch["url"])
+        save_catalogue(doc, root)
+    pending = len(catalogue_pending(root))
+    log(f"Channel refresh: {listed} video(s) listed, {added} new placeholder(s) added, {updated} refreshed — "
+        f"{pending} not downloaded yet. Nothing was downloaded.")
+    for t in new_titles[:25]:
+        log("  + " + t[:100])
+    if len(new_titles) > 25:
+        log(f"  … and {len(new_titles) - 25} more")
+    return {"listed": listed, "added": added, "updated": updated, "pending": pending,
+            "new_titles": new_titles, "channels": names}
+
+
+def catalogue_pending(root: str | None = None) -> list[dict]:
+    """Placeholder rows for catalogued videos that aren't in the archive yet (shown in the video list)."""
+    root = root or ROOT
+    doc = read_catalogue(root)
+    out: list[dict] = []
+    for e in doc["entries"]:
+        f = e.get("file")
+        if f and root and os.path.exists(os.path.join(root, f)):
+            continue                                              # already downloaded into the archive
+        dur = e.get("duration")
+        out.append({
+            "id": e["id"], "title": e.get("title") or e["id"], "mp4": None, "pending": True,
+            "url": e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
+            "channel": e.get("channel", ""), "added": e.get("added", ""),
+            "date": (e.get("added") or "")[:10], "probe": {"dur": dur} if dur else {},
+            "has_transcript": False, "tr_chars": 0, "pending_dur": dur,
+        })
+    return out
+
+
+def catalogue_download(root: str | None, ids: list[str] | None = None, log=None, progress=None) -> dict:
+    """Download the catalogue placeholders with the given video ids (or every pending one)."""
+    log = log or (lambda s: None)
+    progress = progress or (lambda d: None)
+    root = root or ROOT
+    if not root or not os.path.isdir(root):
+        raise RuntimeError("Open or create an archive first.")
+    doc = read_catalogue(root)
+    tok = set(ids or [])
+    targets = []
+    for e in doc["entries"]:
+        f = e.get("file")
+        if f and os.path.exists(os.path.join(root, f)):
+            continue
+        if tok and e["id"] not in tok:
+            continue
+        targets.append(e)
+    if not targets:
+        raise RuntimeError("Nothing to download — no matching placeholder records are pending.")
+    st = settings()
+    downloaded: list[str] = []
+    errors: list[str] = []
+    cancelled = False
+    total = len(targets)
+    log(f"Downloading {total} placeholder video(s) from the catalogue …")
+    for i, e in enumerate(targets):
+        progress({"index": i + 1, "total": total, "title": e.get("title") or e["id"]})
+        log(f"({i + 1}/{total}) {e.get('title', e['id'])[:80]}")
+        url = e.get("url") or f"https://www.youtube.com/watch?v={e['id']}"
+        try:
+            res = download_urls([url], root=root, quality=st["dl_quality"], subtitles=st["dl_subs"],
+                                playlist=False, max_items=st["dl_max"], transcribe=st["auto_transcribe"],
+                                model=st["whisper_model"], device=st["whisper_device"], log=log)
+        except Exception as ex:  # noqa: BLE001
+            errors.append(f"{e.get('title', e['id'])[:60]}: {ex}")
+            log(f"  ✗ {ex}")
+            continue
+        if res.get("cancelled"):
+            cancelled = True
+            break
+        files = res.get("downloaded") or []
+        if files:
+            e["file"] = files[0]
+            e["status"] = "downloaded"
+            e["downloaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            save_catalogue(doc, root)
+            downloaded.append(files[0])
+        else:
+            errs = res.get("errors") or ["no file was produced"]
+            errors.extend(f"{e.get('title', e['id'])[:60]}: {x}" for x in errs[:2])
+    save_catalogue(doc, root)
+    rescan()
+    log(f"Catalogue download finished: {len(downloaded)} of {total} video(s) downloaded"
+        + (f", {len(errors)} error(s)" if errors else "") + (" (cancelled)." if cancelled else "."))
+    return {"downloaded": downloaded, "errors": errors, "cancelled": cancelled, "total": total,
+            "pending": len(catalogue_pending(root))}

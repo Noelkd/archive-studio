@@ -56,8 +56,15 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   Paste a YouTube channel link (`@handle`, `/channel/…`, `/c/…`, `/user/…`) and the window
   offers channel options right under the URL box: **Videos**, **Shorts**, **Live streams**
   and **Playlists** — each ticked tab is downloaded as a whole listing (a pasted `/shorts`
-  link preselects only Shorts, otherwise your last choice is remembered).
-- **Videos & Transcripts** — browse your videos, transcribe one or many, label speakers and
+  link preselects only Shorts, otherwise your last choice is remembered). For a channel you
+  then choose **Catalogue channel (no download)** — the default for a new/empty archive — or
+  **Download everything now**. Cataloguing lists every video (a few seconds, nothing
+  downloaded) and stores a placeholder record for each one.
+- **Videos & Transcripts** — placeholders from a catalogued channel sit in the same list marked
+  **not downloaded**; select one and press **Download**, or **Download all pending**.
+  **Refresh channel** checks the saved channel(s) for new uploads and adds them as placeholders
+  without downloading anything. (Selecting a placeholder locks cut / transcribe until it is
+  downloaded.) The list also lets you browse your videos, transcribe one or many, label speakers and
   give them names, read and search transcripts, preview a video and cut a range. Click any
   paragraph in a transcript and the preview jumps to that moment and plays — and as the video
   plays, the paragraph being spoken is highlighted and scrolled into view (timings are saved

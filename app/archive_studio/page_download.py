@@ -140,6 +140,24 @@ class DownloadPage(QWidget):
             f"Files are saved to the archive root; subtitles become transcripts."
             if ver else f'yt-dlp is not installed — run: "{sys.executable}" -m pip install yt-dlp')
 
+    def _catalogue_channels(self, ch_urls, tabs):
+        """List the channel(s) into placeholder records — no media is downloaded."""
+        self.progress.setValue(0)
+        self.lbl_cur.setText("Listing channel videos (no downloads)…")
+        ok = self.win.run_task("Listing YouTube channel videos (no downloads)", br.catalogue_add_channels,
+                               self._catalogued, br.ROOT, ch_urls, tabs)
+
+    def _catalogued(self, res: dict):
+        msg = (f"Listed {res.get('listed', 0)} video(s) on the channel — {res.get('added', 0)} new placeholder(s), "
+               f"{res.get('updated', 0)} refreshed · nothing downloaded. Pick what to download under "
+               f"Videos & Transcripts.")
+        self.win.log(msg)
+        self.win.status_msg(msg)
+        self.lbl_cur.setText(msg)
+        self.progress.setValue(0)
+        self.win.goto_page(self.win.videos_page)
+        self.win.reload_sources()
+
     def _on_progress(self, d: dict):
         pct = float(d.get("pct") or 0.0)
         self.progress.setValue(int(max(0, min(100, pct))))
@@ -208,6 +226,32 @@ class DownloadPage(QWidget):
                                         "the YouTube channel link.")
                 return
             br.save_settings({"dl_tabs": channel_tabs})     # remember the choice for next time
+            # A channel: catalogue it (placeholder records, no downloads) unless the user says otherwise.
+            ch_urls = [u for u in urls if br.youtube_channel_info(u)]
+            try:
+                has_media = bool(br.all_videos()) or bool(br.read_catalogue()["entries"])
+            except Exception:  # noqa: BLE001
+                has_media = False
+            box = QMessageBox(self)
+            box.setWindowTitle("YouTube channel")
+            box.setIcon(QMessageBox.Question)
+            box.setText("Catalogue the channel instead of downloading everything?")
+            box.setInformativeText(
+                "Catalogue channel lists every video as a placeholder record (takes a few seconds, downloads "
+                "nothing). The placeholders appear under Videos & Transcripts, where you pick the ones to "
+                "download — and “Refresh channel” adds new uploads later without downloading them.\n\n"
+                "Or download the whole channel now as before.")
+            btn_cat = box.addButton("Catalogue channel (no download)", QMessageBox.AcceptRole)
+            btn_all = box.addButton("Download everything now", QMessageBox.ActionRole)
+            box.addButton(QMessageBox.Cancel)
+            box.setDefaultButton(btn_cat if not has_media else btn_all)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_cat:
+                self._catalogue_channels(ch_urls, channel_tabs)
+                return
+            if clicked != btn_all:
+                return
         if st["auto_transcribe"]:
             self.win.append_log("Note: transcription of downloaded videos runs after each download finishes.")
         self.progress.setValue(0)

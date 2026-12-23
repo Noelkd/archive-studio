@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, Qt, QUrl
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView, QLabel,
@@ -296,10 +296,30 @@ class VideosPage(QWidget):
         self.tbl.setToolTip("Title cell shows date, duration and resolution on hover")
         self.lbl_multi = QLabel("Ctrl/Shift-click rows to select several videos for transcription.")
         self.lbl_multi.setStyleSheet("color:#777; font-size:8.5pt;")
+        # channel-catalogue actions: download placeholders, refresh the listing (no downloads)
+        self.btn_dl = QPushButton("Download")
+        self.btn_dl.setToolTip("Download the selected placeholder video(s) into the archive")
+        self.btn_dl.setEnabled(False)
+        self.btn_dl.clicked.connect(self._download_selected_placeholders)
+        self.btn_dl_all = QPushButton("Download all pending")
+        self.btn_dl_all.setToolTip("Download every placeholder video listed from the channel")
+        self.btn_dl_all.setEnabled(False)
+        self.btn_dl_all.clicked.connect(self._download_all_placeholders)
+        self.btn_refresh_ch = QPushButton("Refresh channel")
+        self.btn_refresh_ch.setToolTip("Check the catalogue channel(s) for new uploads and add placeholder "
+                                       "records — nothing is downloaded")
+        self.btn_refresh_ch.setEnabled(False)
+        self.btn_refresh_ch.clicked.connect(self._refresh_channel)
+        dl_row = QHBoxLayout()
+        dl_row.addWidget(self.btn_dl)
+        dl_row.addWidget(self.btn_dl_all)
+        dl_row.addWidget(self.btn_refresh_ch)
+        dl_row.addStretch()
         left = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
         lv.addWidget(self.tbl, 1)
+        lv.addLayout(dl_row)
         lv.addWidget(self.lbl_multi)
 
         # ------------------------------------------------------------ right-top: preview + cut
@@ -317,8 +337,8 @@ class VideosPage(QWidget):
             sp.setDecimals(2)
             sp.setRange(0, 100000)
             sp.setSuffix(" s")
-        b_in = QPushButton("In = playhead")
-        b_out = QPushButton("Out = playhead")
+        b_in = self.b_in = QPushButton("In = playhead")
+        b_out = self.b_out = QPushButton("Out = playhead")
         b_in.clicked.connect(lambda: self.sp_t0.setValue(self.player.position()))
         b_out.clicked.connect(lambda: self.sp_t1.setValue(self.player.position()))
         cut_row1 = QHBoxLayout()
@@ -456,46 +476,72 @@ class VideosPage(QWidget):
         lay.addWidget(split, 1)
 
     # ---------------------------------------------------------------- list data
+    @staticmethod
+    def _vkey(v: dict):
+        """Identity of a row: the file path, or 'cat:<id>' for a not-downloaded placeholder."""
+        return v.get("mp4") or ("cat:" + str(v.get("id", "")))
+
     def set_videos(self, videos: list[dict]):
-        cur_mp4 = self._current["mp4"] if self._current else None
-        sel_mp4 = {v["mp4"] for v in self.selected_videos()}
+        try:
+            pend = br.catalogue_pending()
+        except Exception:  # noqa: BLE001
+            pend = []
+        videos = list(videos) + pend
+        cur_key = self._vkey(self._current) if self._current else None
+        sel_keys = {self._vkey(v) for v in self.selected_videos()}
         self.videos = videos
         n_tr = sum(1 for v in videos if v.get("has_transcript"))
-        self.lbl.setText(f"{len(videos)} video(s), {n_tr} with transcript")
-        self._apply_filter(reselect=(cur_mp4, sel_mp4))
+        extra = f", {len(pend)} not downloaded" if pend else ""
+        self.lbl.setText(f"{len(videos)} video(s), {n_tr} with transcript{extra}")
+        self._apply_filter(reselect=(cur_key, sel_keys))
 
     def _apply_filter(self, reselect=None):
         f = self.ed_filter.text().strip().lower()
         self.filtered = [v for v in self.videos if not f or f in v["title"].lower() or f in v["date"]]
-        cur_mp4, sel_mp4 = reselect if reselect else (
-            (self._current["mp4"] if self._current else None), {v["mp4"] for v in self.selected_videos()})
+        cur_key, sel_keys = reselect if reselect else (
+            (self._vkey(self._current) if self._current else None),
+            {self._vkey(v) for v in self.selected_videos()})
         self._loading_row = True
         self.tbl.setRowCount(len(self.filtered))
         for r, v in enumerate(self.filtered):
+            pend = bool(v.get("pending"))
             pr = v.get("probe", {})
             res = f"{pr.get('w')}×{pr.get('h')} @{pr.get('fps')} fps" if pr.get("w") else "…"
             dur = br.fmt_time(pr.get("dur")) if pr else "…"
-            tr = v.get("tr_chars") or ("transcript" if v.get("has_transcript") else "none")
+            if pend:
+                tr = "not downloaded"
+                tt = (f"[{v['id']}] {v['title']}\nYouTube channel {(v.get('channel') or '?')} — listed "
+                      f"{(v.get('added') or v.get('date') or '')[:10]}\nNot downloaded yet — select it and "
+                      f"press Download (or Download all pending).")
+            else:
+                tr = v.get("tr_chars") or ("transcript" if v.get("has_transcript") else "none")
+                tt = f"[{v['id']}] {v['date']} — {v['title']}\n{res} · {dur}"
             vals = [v["date"], v["title"], dur, tr]
             for k, val in enumerate(vals):
                 it = QTableWidgetItem(str(val))
                 if k == 1:
-                    it.setToolTip(f"[{v['id']}] {v['date']} — {v['title']}\n{res} · {dur}")
-                if k == 3 and not v.get("has_transcript"):
-                    it.setForeground(Qt.darkYellow)
+                    it.setToolTip(tt)
+                if pend and k in (0, 2):
+                    it.setForeground(QColor(130, 150, 170))
+                if k == 3:
+                    if pend:
+                        it.setForeground(QColor(90, 170, 220))
+                    elif not v.get("has_transcript"):
+                        it.setForeground(Qt.darkYellow)
                 self.tbl.setItem(r, k, it)
         self._loading_row = False
         # restore selection (multi-select aware) and current row
         scroll = self.tbl.verticalScrollBar().value()
-        target = next((r for r, v in enumerate(self.filtered) if v["mp4"] == cur_mp4), None)
+        target = next((r for r, v in enumerate(self.filtered) if self._vkey(v) == cur_key), None)
         self._loading_row = True
         if target is not None:
             self.tbl.setCurrentCell(target, 0)
         for r, v in enumerate(self.filtered):
-            if v["mp4"] in sel_mp4:
+            if self._vkey(v) in sel_keys:
                 self.tbl.setRangeSelected(QTableWidgetSelectionRange(r, 0, r, 3), True)
         self._loading_row = False
         self.tbl.verticalScrollBar().setValue(scroll)
+        self._update_catalogue_buttons()
         self._selected(force=True)
 
     def current_video(self) -> dict | None:
@@ -513,7 +559,7 @@ class VideosPage(QWidget):
 
     def goto(self, video: dict):
         for r, v in enumerate(self.filtered):
-            if v["id"] == video["id"] and v["mp4"] == video["mp4"]:
+            if v["id"] == video["id"] and self._vkey(v) == self._vkey(video):
                 self.tbl.setCurrentCell(r, 0)
                 self.tbl.selectRow(r)
                 return
@@ -525,22 +571,76 @@ class VideosPage(QWidget):
         v = self.current_video()
         if not v:
             return
-        changed = self._current is None or self._current["mp4"] != v["mp4"]
+        changed = self._current is None or self._vkey(self._current) != self._vkey(v)
         if changed and self._editing:
             self._confirm_leave_edit()          # save or discard pending edits to the previous video
         self._current = v
         if changed or force:
             pr = v.get("probe", {})
-            self.lbl_title.setText(f"[{v['id']}] {v['date']} — {v['title']}\n{pr.get('w')}×{pr.get('h')}, "
-                                   f"{br.fmt_time(pr.get('dur'))}, {pr.get('fps')} fps, {pr.get('vcodec')}")
-            self.player.player.stop()
-            self.player.load(v["mp4"], start=0)
-            self.ed_name.setText(f"{self.win.next_clip_order():03d}_{br.slug(v['title'], 36)}")
-            self.sp_t0.setValue(0.0)
-            self.sp_t1.setValue(min(10.0, float(pr.get("dur") or 10.0)))
+            if v.get("pending"):
+                self.lbl_title.setText(
+                    f"[{v['id']}] {v['title']}\nNot downloaded yet"
+                    + (f" — YouTube channel: {v.get('channel')}" if v.get("channel") else "")
+                    + (f" · listed {(v.get('added') or v.get('date') or '')[:10]}" if (v.get("added") or v.get("date")) else "")
+                    + "\nPress “Download” (under the video list) to fetch this video into the archive.")
+                self.player.player.stop()
+                self.player.player.setSource(QUrl())
+                self.player._path = ""
+                self.sp_t0.setValue(0.0)
+                self.sp_t1.setValue(min(10.0, float(pr.get("dur") or 10.0)))
+            else:
+                self.lbl_title.setText(f"[{v['id']}] {v['date']} — {v['title']}\n{pr.get('w')}×{pr.get('h')}, "
+                                       f"{br.fmt_time(pr.get('dur'))}, {pr.get('fps')} fps, {pr.get('vcodec')}")
+                self.player.player.stop()
+                self.player.load(v["mp4"], start=0)
+                self.ed_name.setText(f"{self.win.next_clip_order():03d}_{br.slug(v['title'], 36)}")
+                self.sp_t0.setValue(0.0)
+                self.sp_t1.setValue(min(10.0, float(pr.get("dur") or 10.0)))
+        self._apply_pending_state(v)
         self._show_transcript(v)
 
+    def _apply_pending_state(self, v: dict):
+        """A not-downloaded placeholder has no media: lock the editing/transcription controls."""
+        pend = bool(v.get("pending"))
+        self._pending_current = pend
+        for w in (self.btn_transcribe, self.btn_retr, self.btn_with, self.btn_names, self.btn_edit,
+                  self.btn_versions, self.btn_cut, self.ed_name, self.sp_t0, self.sp_t1, self.b_in,
+                  self.b_out):
+            w.setEnabled(not pend)
+        if pend:
+            self.btn_stop_tr.setEnabled(False)
+        self.btn_dl.setEnabled(pend)
+        self._update_catalogue_buttons()
+
+    def _update_catalogue_buttons(self):
+        pend = sum(1 for v in self.videos if v.get("pending"))
+        self.btn_dl_all.setEnabled(bool(pend))
+        self.btn_dl_all.setText(f"Download all pending ({pend})" if pend else "Download all pending")
+        try:
+            has_ch = bool(br.read_catalogue()["channels"])
+        except Exception:  # noqa: BLE001
+            has_ch = False
+        self.btn_refresh_ch.setEnabled(has_ch)
+        cur = self._current
+        self.btn_dl.setEnabled(bool(cur and cur.get("pending")))
+
     def _show_transcript(self, v: dict):
+        if v.get("pending"):
+            self._tr_segments, self._tr_ranges = [], []
+            self.txt.setPlainText(
+                "This video is listed from a YouTube channel but has not been downloaded yet.\n\n"
+                + (f"URL: {v.get('url')}\n\n" if v.get("url") else "")
+                + "Press “Download” under the video list (or “Download all pending”) to fetch it into the "
+                  "archive — then it behaves like any other video here (preview, transcribe, cut).")
+            self.lbl_tr.setText("Transcript — not downloaded yet")
+            self.ed_find.setEnabled(False)
+            self.txt.setExtraSelections([])
+            self._hl_idx = None
+            self.btn_edit.setEnabled(False)
+            self.btn_versions.setEnabled(False)
+            self.btn_names.setEnabled(False)
+            self.txt.viewport().setCursor(Qt.IBeamCursor)
+            return
         text = br.read_transcript(v)
         sp = br.speaker_summary(v)
         sp_txt = ("   ·   " + ", ".join(f"{s['label']} {s['share']}%" for s in sp["speakers"])) if sp else ""
@@ -648,7 +748,7 @@ class VideosPage(QWidget):
 
     def _follow_playhead(self, t: float):
         """Highlight (and reveal) the transcript paragraph that is being spoken as the video plays."""
-        if self._editing or not self._tr_ranges or not self._current:
+        if self._editing or not self._tr_ranges or not self._current or not self._current.get("mp4"):
             return
         # only follow when the preview is playing THIS video (not a clip / another file)
         if not self.player._path or os.path.abspath(self._current.get("mp4", "")) != self.player._path:
@@ -857,6 +957,78 @@ class VideosPage(QWidget):
         self.win.status_msg(f"✓ {os.path.basename(meta['clip'])}  {meta['dur']}s")
         self.player.load(meta["clip"], autoplay=True)
 
+    # ---------------------------------------------------------------- channel catalogue actions
+    def _dl_progress(self, d: dict):
+        self.win.status_msg(f"Downloading {d.get('index', '?')}/{d.get('total', '?')}: "
+                            f"{str(d.get('title', ''))[:60]}")
+
+    def _download_selected_placeholders(self):
+        vids = [v for v in self.selected_videos() if v.get("pending")]
+        if not vids:
+            QMessageBox.information(self, "No placeholder selected",
+                                    "Select a “not downloaded” row in the list, or use “Download all pending”.")
+            return
+        self._download_placeholders(vids)
+
+    def _download_all_placeholders(self):
+        vids = [v for v in self.videos if v.get("pending")]
+        if not vids:
+            return
+        self._download_placeholders(vids)
+
+    def _download_placeholders(self, vids):
+        vids = [v for v in vids if v.get("pending")]
+        if not vids:
+            return
+        if len(vids) > 1:
+            if QMessageBox.question(self, "Download placeholders",
+                                    f"Download {len(vids)} placeholder video(s) into the archive?\n\n"
+                                    "Subtitles and auto-transcribe follow Settings → Import & Download.") \
+                    != QMessageBox.Yes:
+                return
+        ids = [v["id"] for v in vids]
+        label = (f"Downloading: {vids[0]['title'][:40]}" if len(vids) == 1
+                 else f"Downloading {len(vids)} placeholder videos")
+        self.win.run_task(label, self._dl_job, self._dl_done, ids, on_progress=self._dl_progress)
+
+    @staticmethod
+    def _dl_job(ids, log=None, progress=None):
+        return br.catalogue_download(br.ROOT, ids, log=log, progress=progress)
+
+    def _dl_done(self, res: dict):
+        n = len(res.get("downloaded") or [])
+        msg = (f"Downloaded {n} of {res.get('total', n)} placeholder video(s)"
+               + (f" — {len(res.get('errors') or [])} error(s)" if res.get("errors") else "")
+               + (" (cancelled)" if res.get("cancelled") else "")
+               + f" · {res.get('pending', 0)} still pending")
+        self.win.log(msg)
+        for e in (res.get("errors") or [])[:5]:
+            self.win.log("  ✗ " + str(e)[:200])
+        self.win.status_msg(msg)
+        self.win.reload_sources()
+
+    def _refresh_channel(self):
+        try:
+            has_ch = bool(br.read_catalogue()["channels"])
+        except Exception:  # noqa: BLE001
+            has_ch = False
+        if not has_ch:
+            QMessageBox.information(self, "No channel catalogue",
+                                    "This archive has no channel catalogue yet — paste a YouTube channel link on "
+                                    "Import & Download and choose “Catalogue channel (no download)”.")
+            return
+        self.win.run_task("Refreshing channel listing (no downloads)", br.catalogue_refresh,
+                          self._refresh_done, br.ROOT)
+
+    def _refresh_done(self, res: dict):
+        msg = (f"Channel refresh: {res.get('added', 0)} new video(s) added as placeholders, "
+               f"{res.get('pending', 0)} pending — nothing downloaded")
+        self.win.log(msg)
+        for t in (res.get("new_titles") or [])[:10]:
+            self.win.log("  + " + t[:100])
+        self.win.status_msg(msg)
+        self.win.reload_sources()
+
     # ---------------------------------------------------------------- transcribe (multi)
     @staticmethod
     def _tr_plan():
@@ -898,9 +1070,14 @@ class VideosPage(QWidget):
         return dlg.choice
 
     def _transcribe(self):
-        vids = self.selected_videos()
+        sel = self.selected_videos()
+        vids = [v for v in sel if not v.get("pending")]
         if not vids:
-            QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
+            if sel:
+                QMessageBox.information(self, "Not downloaded",
+                                        "The selected row(s) are channel placeholders — press “Download” first.")
+            else:
+                QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
         speakers, model, device, summary, note = self._tr_plan()
         if note:
@@ -941,9 +1118,14 @@ class VideosPage(QWidget):
 
     def _retranscribe(self):
         """Redo the selected video(s) from scratch with the current Settings, ignoring caches."""
-        vids = self.selected_videos()
+        sel = self.selected_videos()
+        vids = [v for v in sel if not v.get("pending")]
         if not vids:
-            QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
+            if sel:
+                QMessageBox.information(self, "Not downloaded",
+                                        "The selected row(s) are channel placeholders — press “Download” first.")
+            else:
+                QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
         speakers, model, device, summary, note = self._tr_plan()
         if note:
@@ -967,7 +1149,7 @@ class VideosPage(QWidget):
         self._start_batch(vids, model, device, speakers, True, num_speakers)
 
     def _transcribe_missing(self):
-        vids = [v for v in self.filtered if not v.get("has_transcript")]
+        vids = [v for v in self.filtered if not v.get("has_transcript") and not v.get("pending")]
         if not vids:
             QMessageBox.information(self, "Nothing missing", "Every video shown already has a transcript.")
             return
@@ -983,9 +1165,14 @@ class VideosPage(QWidget):
 
     def _transcribe_with(self):
         """One-off transcription options for the selected rows (Settings unchanged)."""
-        vids = self.selected_videos()
+        sel = self.selected_videos()
+        vids = [v for v in sel if not v.get("pending")]
         if not vids:
-            QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
+            if sel:
+                QMessageBox.information(self, "Not downloaded",
+                                        "The selected row(s) are channel placeholders — press “Download” first.")
+            else:
+                QMessageBox.information(self, "No video", "Select one or more videos in the list first.")
             return
         dlg = TranscribeWithDialog(self, len(vids))
         if dlg.exec() != QDialog.Accepted:
@@ -1036,7 +1223,7 @@ class VideosPage(QWidget):
     def _speakers_btn(self):
         """Context action: add speaker labels to a plain transcript, or name existing speakers."""
         v = self._current
-        if not v:
+        if not v or v.get("pending"):
             return
         if br.speaker_summary(v):
             self._name_speakers()
