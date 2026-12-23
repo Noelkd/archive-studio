@@ -66,7 +66,11 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   streams / Playlists ticks appear; the primary button becomes **Create cache** and loads
   every video into the project as placeholders without downloading. The archive name is
   suggested from the target and always made a legal folder name (illegal characters removed,
-  reserved Windows names avoided, no trailing dots).
+  reserved Windows names avoided, no trailing dots; a source folder that would collide with its
+  own name gets “… Archive”). **If the archive folder already exists** (and isn’t empty) the
+  preview and button change to **Overwrite archive**; Create asks to overwrite / reuse it —
+  existing files stay, the new target is merged in (same-name files replaced, new videos /
+  placeholders / transcripts added).
 - **Videos & Transcripts** — placeholders from a catalogued channel sit in the same list marked
   **not downloaded**; select one and press **Download**, or **Download all pending**.
   **Refresh channel** checks the saved channel(s) for new uploads and adds them as placeholders

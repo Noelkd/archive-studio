@@ -1601,8 +1601,13 @@ def timeline_total(items: list[dict]) -> float:
 
 # ----------------------------------------------------------------------------- new archive / download
 
-def create_archive(parent: str, name: str, transcripts_folder: bool = True) -> str:
-    """Create a new archive folder (with a Transcripts sub-folder) and return its path."""
+def create_archive(parent: str, name: str, transcripts_folder: bool = True, overwrite: bool = False) -> str:
+    """Create a new archive folder (with a Transcripts sub-folder) and return its path.
+
+    If the folder already exists and isn't empty this raises, unless `overwrite=True` — then the
+    existing folder is reused as the archive (its files stay; later imports/catalogue merges
+    overwrite same-name files and add new items).
+    """
     name = (name or "").strip().rstrip(". ")
     if not name or re.search(r'[<>:"/\\|?*]', name):
         raise RuntimeError("Enter a valid folder name (no  < > : \" / \\ | ? * ).")
@@ -1610,7 +1615,9 @@ def create_archive(parent: str, name: str, transcripts_folder: bool = True) -> s
     if not os.path.isdir(parent):
         raise RuntimeError(f"Parent folder not found: {parent}")
     path = os.path.join(parent, name)
-    if os.path.isdir(path) and os.listdir(path):
+    if os.path.isfile(path):
+        raise RuntimeError(f"A file with that name already exists here:\n{path}")
+    if os.path.isdir(path) and os.listdir(path) and not overwrite:
         raise RuntimeError(f"Folder already exists and is not empty:\n{path}")
     os.makedirs(path, exist_ok=True)
     if transcripts_folder:

@@ -301,6 +301,17 @@ class NewArchiveDialog(QDialog):
                 sug = targets.legal_folder_name(svc.suggest_name(payload), svc.label + " Archive")
             except Exception:  # noqa: BLE001
                 sug = ""
+            # Folder target: never suggest creating the archive on top of the source folder itself
+            if sug and payload.get("kind") == "folder" and payload.get("path"):
+                try:
+                    loc_for = (self.loc_edit.text().strip()
+                               if (self._loc_touched and self.loc_edit.text().strip())
+                               else os.path.dirname(payload["path"]))
+                    cand = os.path.abspath(os.path.join(loc_for, targets.legal_folder_name(sug, "New Archive")))
+                    if os.path.normcase(cand) == os.path.normcase(os.path.abspath(payload["path"])):
+                        sug = targets.legal_folder_name(sug + " Archive", "New Archive")
+                except Exception:  # noqa: BLE001
+                    pass
             cur = self.name_edit.text().strip()
             if sug and (not self._name_touched or cur in ("", self._auto_name)):
                 self._set_name(sug)
@@ -323,11 +334,21 @@ class NewArchiveDialog(QDialog):
     def _preview(self):
         name = targets.legal_folder_name(self.name_edit.text().strip(), "") if self.name_edit.text().strip() else ""
         loc = self.loc_edit.text().strip()
+        svc = self._svc()
+        exists_nonempty = False
         if name and loc:
+            full = os.path.join(os.path.abspath(loc), name)
+            exists_nonempty = os.path.isdir(full) and bool(os.listdir(full))
             fixed = "" if name == self.name_edit.text().strip() else "   (made legal as a folder name)"
-            self.lbl_preview.setText(f"Will create:  {os.path.join(loc, name)}{fixed}")
+            if exists_nonempty:
+                self.lbl_preview.setText(f"Already exists:  {full}   —   Create will ask to overwrite / reuse it")
+            else:
+                self.lbl_preview.setText(f"Will create:  {full}{fixed}")
         else:
             self.lbl_preview.setText("")
+        # the primary button announces the overwrite up front (instead of "Create archive" / "Create cache")
+        if hasattr(self, "btn_create"):
+            self.btn_create.setText("Overwrite archive" if exists_nonempty else svc.create_label)
 
     def _create(self):
         svc = self._svc()
@@ -356,8 +377,26 @@ class NewArchiveDialog(QDialog):
             return
         if legal != raw:
             self._set_name(legal)                       # make the corrected name visible
+        loc = self.loc_edit.text().strip()
+        full = os.path.join(os.path.abspath(loc), legal) if loc else ""
+        overwrite = False
+        if full and os.path.isdir(full) and os.listdir(full):
+            box = QMessageBox(self)
+            box.setWindowTitle("Archive already exists")
+            box.setIcon(QMessageBox.Question)
+            box.setText(f"“{legal}” already exists and isn’t empty.")
+            box.setInformativeText(f"{full}\n\nOverwrite / use this existing archive? Its files stay where they "
+                                   f"are; the new target is merged in — same-name files may be replaced, new "
+                                   f"videos / placeholders / transcripts are added.")
+            btn_ow = box.addButton("Overwrite archive", QMessageBox.AcceptRole)
+            btn_cancel = box.addButton("Cancel", QMessageBox.RejectRole)
+            box.setDefaultButton(btn_cancel)
+            box.exec()
+            if box.clickedButton() != btn_ow:
+                return
+            overwrite = True
         try:
-            self.path = br.create_archive(self.loc_edit.text().strip(), legal, self.chk_tr.isChecked())
+            self.path = br.create_archive(loc, legal, self.chk_tr.isChecked(), overwrite=overwrite)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "Cannot create archive", str(e))
             return
