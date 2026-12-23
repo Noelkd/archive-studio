@@ -1913,6 +1913,8 @@ def download_urls(urls: list[str], root: str | None = None, quality: str = "1080
                 log(f"Transcribing {v['title'][:60]} …")
                 try:
                     transcribe_video(v, model, device, log)
+                    progress({"event": "transcript_written", "video": os.path.basename(v["mp4"]),
+                              "title": v["title"]})
                 except Exception as e:  # noqa: BLE001
                     log(f"Transcription failed for {v['title'][:40]}: {e}")
         rescan()
@@ -2847,6 +2849,7 @@ def catalogue_download(root: str | None, ids: list[str] | None = None, log=None,
             e["downloaded_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
             save_catalogue(doc, root)
             downloaded.append(files[0])
+            progress({"event": "video_added", "video": files[0], "title": e.get("title") or e["id"]})
         else:
             errs = res.get("errors") or ["no file was produced"]
             errors.extend(f"{e.get('title', e['id'])[:60]}: {x}" for x in errs[:2])
@@ -3007,6 +3010,7 @@ def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrases, before_
             if not v.get("has_transcript"):
                 _write_transcript_from_words(v, words)
             res["scanned"] += 1
+            progress({"event": "transcript_written", "video": os.path.basename(v["mp4"]), "title": title})
             progress({"index": i + 1, "total": len(entries), "title": title, "stage": "searching"})
             # every phrase gets its own fuzzy search over the same word list
             spans: list[dict] = []
@@ -3055,6 +3059,7 @@ def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrases, before_
                     write_json(_sidecar(meta["clip"]), meta)
                     clips_here.append(os.path.basename(meta["clip"]))
                     res["clips"].append(os.path.basename(meta["clip"]))
+                    progress({"event": "clip_added", "clip": os.path.basename(meta["clip"]), "title": title})
                     log(f"    clip {n}/{len(merged)}: {os.path.basename(meta['clip'])}  "
                         f"[{fmt_tc(m['s0'])} – {fmt_tc(m['s1'])}]  {m['s1'] - m['s0']:.1f}s")
             else:
@@ -3085,6 +3090,7 @@ def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrases, before_
         else:
             e.update({"file": files[0], "status": "downloaded", "hunted": ts, "hunt": hunt_info})
         save_catalogue(doc, root)
+        progress({"event": "video_removed" if delete_video else "video_added", "video": files[0]})
     save_catalogue(doc, root)
     rescan()
     hits_txt = (" (“" + "”, “".join(res["found_phrases"]) + "”)") if res["found_phrases"] else ""

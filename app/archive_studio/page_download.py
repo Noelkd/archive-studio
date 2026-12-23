@@ -161,6 +161,8 @@ class DownloadPage(QWidget):
         self.win.reload_sources()
 
     def _on_progress(self, d: dict):
+        if d.get("event"):           # live-refresh signal (transcript / clip written), not download %
+            return
         pct = float(d.get("pct") or 0.0)
         self.progress.setValue(int(max(0, min(100, pct))))
         parts = [d.get("file") or "", f"{pct:.1f}%"]

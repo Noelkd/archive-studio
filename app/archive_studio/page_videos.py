@@ -1048,6 +1048,8 @@ class VideosPage(QWidget):
 
     # ---------------------------------------------------------------- channel catalogue actions
     def _dl_progress(self, d: dict):
+        if d.get("event"):
+            return
         self.win.status_msg(f"Downloading {d.get('index', '?')}/{d.get('total', '?')}: "
                             f"{str(d.get('title', ''))[:60]}")
 
@@ -1142,6 +1144,8 @@ class VideosPage(QWidget):
                                      log=log, progress=progress)
 
     def _hunt_progress(self, d: dict):
+        if d.get("event"):
+            return
         self.win.status_msg(f"Hunting {d.get('index', '?')}/{d.get('total', '?')}: "
                             f"{str(d.get('title', ''))[:48]} — {d.get('stage', '')}")
 
@@ -1337,6 +1341,8 @@ class VideosPage(QWidget):
         return br.transcribe_many(vids, model, device, speakers, log, progress, force, num_speakers)
 
     def _progress(self, d: dict):
+        if d.get("event"):
+            return
         self.win.status_msg(f"Transcribing {d.get('index')}/{d.get('total')}: {d.get('title', '')[:60]}")
 
     def _transcribed(self, results):

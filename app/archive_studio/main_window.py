@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QDockWidget, QFileDialog, 
 
 from . import bridge as br
 from . import targets
+from .eta import POLL_MS as ETA_POLL_MS, JobEta
 from .page_cards import CardsPage
 from .page_download import DownloadPage
 from .page_library import LibraryPage
@@ -518,11 +519,28 @@ class MainWindow(QMainWindow):
         self.status_label.setStyleSheet("color:#bbb;")
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
-        self.progress.setFixedWidth(140)
+        self.progress.setFixedWidth(250)                 # room for "3/10 · ~4 min left"
+        self.progress.setTextVisible(True)
+        self.progress.setAlignment(Qt.AlignCenter)
+        self.progress.setFormat("")
+        self.progress.setStyleSheet("QProgressBar { font-size:8.5pt; }")
         self.progress.setVisible(False)
         sb.addWidget(self.status_label, 1)
         sb.addPermanentWidget(self.progress)
         self.setStatusBar(sb)
+        # slowly-polled average ETA for whatever task is running (see eta.py)
+        self._eta = JobEta()
+        self._task_progress_cb = None
+        self._eta_timer = QTimer(self)
+        self._eta_timer.setInterval(ETA_POLL_MS)
+        self._eta_timer.timeout.connect(self._eta_tick)
+        # live refresh while long jobs run (transcripts written / clips cut) - coalesced on a slow timer
+        self._live_videos = False
+        self._live_library = False
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setInterval(800)
+        self._live_timer.timeout.connect(self._apply_live_refresh)
 
         # ---- menu
         m_file = self.menuBar().addMenu("&File")
@@ -742,15 +760,74 @@ class MainWindow(QMainWindow):
         self.append_log(label + " …")
         w = Worker(fn, *args, **kwargs)
         w.log.connect(self.append_log)
-        if on_progress is not None:
-            w.progress.connect(on_progress)
+        # every progress event feeds the ETA tracker; the page's own callback still runs as before
+        self._eta.reset()
+        self._task_progress_cb = on_progress
+        w.progress.connect(self._on_task_progress)
         w.done.connect(lambda res: self._task_done(label, res, on_done))
         w.failed.connect(lambda err: self._task_failed(label, err))
         self._worker = w
+        self._eta_timer.start()
         w.start()
         return True
 
+    def _on_task_progress(self, d):
+        """Progress events from the worker: feed the ETA average, live-refresh, then the page handler."""
+        if isinstance(d, dict):
+            self._eta.feed(d)
+            ev = d.get("event")
+            if ev in ("transcript_written", "video_added", "video_removed"):
+                self._live_videos = True
+                self._live_timer.start()
+            elif ev == "clip_added":
+                self._live_library = True
+                self._live_timer.start()
+        cb = self._task_progress_cb
+        if cb is not None:
+            cb(d)
+
+    def _apply_live_refresh(self):
+        """While a job keeps running: show new clips in the Clip Library and new/updated transcripts
+        in the Videos & Transcripts list (never while the user is editing a transcript)."""
+        do_lib, do_vid = self._live_library, self._live_videos
+        self._live_library = self._live_videos = False
+        if do_lib:
+            try:
+                self.refresh_library()
+            except Exception:  # noqa: BLE001
+                pass
+        if do_vid:
+            pg = self.videos_page
+            if getattr(pg, "_editing", False):
+                return                      # don't clobber the transcript editor mid-edit
+            try:
+                br.rescan()
+                pg.set_videos(br.all_videos())
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _eta_tick(self):
+        """Slow poll (every ~2 s): show the averaged time left on the progress bar."""
+        snap = self._eta.snapshot()
+        if snap["kind"] and snap["fraction"] is not None:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(int(round(max(0.0, min(1.0, snap["fraction"])) * 100)))
+            self.progress.setFormat(snap["text"])
+        else:
+            self.progress.setRange(0, 0)             # no estimate yet: plain busy animation
+            self.progress.setFormat("")
+
+    def _stop_eta(self):
+        self._eta_timer.stop()
+        self._live_timer.stop()
+        self._live_videos = self._live_library = False
+        self._task_progress_cb = None
+        self.progress.setRange(0, 0)
+        self.progress.setFormat("")
+        self._eta.reset()
+
     def _task_done(self, label, res, on_done):
+        self._stop_eta()
         self.progress.setVisible(False)
         self._busy = False
         self._worker = None
@@ -764,6 +841,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText(label + " — done")
 
     def _task_failed(self, label, err):
+        self._stop_eta()
         self.progress.setVisible(False)
         self._busy = False
         self._worker = None
