@@ -157,9 +157,13 @@ class PhraseHuntDialog(QDialog):
         intro.setStyleSheet("color:#aaa;")
         lay.addWidget(intro)
         form = QFormLayout()
-        self.ed_phrase = QLineEdit()
-        self.ed_phrase.setPlaceholderText("the phrase to look for — e.g. a name or a sentence fragment")
-        form.addRow("Phrase:", self.ed_phrase)
+        self.ed_phrase = QPlainTextEdit()
+        self.ed_phrase.setFixedHeight(66)
+        self.ed_phrase.setPlaceholderText("one or more phrases — separate with commas, semicolons or new lines\n"
+                                          "e.g. special kind of depressing, gunge, self improvement")
+        self.ed_phrase.setToolTip("Type or paste a list of phrases (commas, semicolons or one per line). Every phrase "
+                                  "is searched in each video; a wide clip is cut around every place any of them is found.")
+        form.addRow("Phrases:", self.ed_phrase)
         self.sp_before = QDoubleSpinBox()
         self.sp_after = QDoubleSpinBox()
         for sp, key, tip in ((self.sp_before, "hunt_before_s", "Seconds kept before the phrase"),
@@ -204,13 +208,14 @@ class PhraseHuntDialog(QDialog):
         lay.addWidget(bb)
 
     def _ok(self):
-        if not self.ed_phrase.text().strip():
-            QMessageBox.information(self, "Phrase needed", "Type the phrase to look for.")
+        if not br.split_phrases(self.ed_phrase.toPlainText()):
+            QMessageBox.information(self, "Phrase needed", "Type at least one phrase to look for.")
             return
         self.accept()
 
     def options(self) -> dict:
-        return {"phrase": " ".join(self.ed_phrase.text().split()),
+        return {"phrase_text": self.ed_phrase.toPlainText().strip(),
+                "phrases": br.split_phrases(self.ed_phrase.toPlainText()),
                 "before": float(self.sp_before.value()), "after": float(self.sp_after.value()),
                 "delete_video": self.chk_del.isChecked(),
                 "scope": self.cmb_scope.currentData() or "all"}
@@ -1125,13 +1130,15 @@ class VideosPage(QWidget):
             pass
         br.clear_transcription_cancel()
         self.btn_stop_tr.setEnabled(True)             # Stop cancels the hunt after the current step
-        label = f"Hunting “{opt['phrase'][:32]}” in {len(ids)} cached video(s)"
-        self.win.run_task(label, self._hunt_job, self._hunt_done, ids, opt["phrase"], opt["before"],
+        phrases = opt["phrases"]
+        what = (f"“{phrases[0][:28]}”" if len(phrases) == 1 else f"{len(phrases)} phrases")
+        label = f"Hunting {what} in {len(ids)} cached video(s)"
+        self.win.run_task(label, self._hunt_job, self._hunt_done, ids, phrases, opt["before"],
                           opt["after"], opt["delete_video"], on_progress=self._hunt_progress)
 
     @staticmethod
-    def _hunt_job(ids, phrase, before, after, delete_video, log=None, progress=None):
-        return br.hunt_cached_phrase(br.ROOT, ids, phrase, before, after, delete_video,
+    def _hunt_job(ids, phrases, before, after, delete_video, log=None, progress=None):
+        return br.hunt_cached_phrase(br.ROOT, ids, phrases, before, after, delete_video,
                                      log=log, progress=progress)
 
     def _hunt_progress(self, d: dict):
@@ -1141,7 +1148,9 @@ class VideosPage(QWidget):
     def _hunt_done(self, res: dict):
         self.btn_stop_tr.setEnabled(False)
         br.clear_transcription_cancel()
-        msg = (f"Phrase hunt: {res.get('scanned', 0)} scanned, {res.get('found', 0)} with “{res.get('phrase', '')}”, "
+        fp = res.get("found_phrases") or []
+        hits = (" (“" + "”, “".join(fp[:4]) + (f"” +{len(fp) - 4}" if len(fp) > 4 else "") + "”)") if fp else ""
+        msg = (f"Phrase hunt: {res.get('scanned', 0)} scanned, {res.get('found', 0)} with hits{hits}, "
                f"{len(res.get('clips') or [])} clip(s) cut"
                + (f", {res.get('deleted', 0)} video(s) removed (transcripts kept)" if res.get("deleted") else "")
                + (" (cancelled)" if res.get("cancelled") else ""))

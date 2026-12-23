@@ -2905,22 +2905,51 @@ def _phrase_occurrences(phrase: str, words: list[dict], min_ratio: float = 0.62,
     return hits
 
 
-def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrase: str, before_s: float = 20.0,
-                       after_s: float = 30.0, delete_video: bool = True, log=None, progress=None) -> dict:
-    """Hunt a phrase through cached (not downloaded) channel videos, one video at a time.
+def split_phrases(text_or_list) -> list[str]:
+    """Parse a phrase list: comma / semicolon / newline separated (a list is also accepted).
 
-    For each pending placeholder: download the video -> transcribe (or use its subtitles) -> search
-    for the phrase -> if found, cut a wide clip (before_s / after_s around each occurrence, overlapping
-    windows merged) into the Clip Library as a plain range cut. The transcript is kept; with
-    delete_video the downloaded video file is removed afterwards so only the clips and the transcript
-    stay. The catalogue entry is marked `hunted` so it stops showing as pending.
+    Quotes around a phrase are dropped, blanks ignored and case-insensitive duplicates removed
+    (first spelling wins).
+    """
+    raw: list[str]
+    if isinstance(text_or_list, (list, tuple)):
+        parts: list[str] = []
+        for item in text_or_list:
+            parts.extend(split_phrases(item) if isinstance(item, str) else [str(item)])
+        return parts
+    raw = re.split(r"[,;\r\n]+", str(text_or_list or ""))
+    out: list[str] = []
+    seen: set[str] = set()
+    for p_ in raw:
+        q = re.sub(r"\s+", " ", p_).strip().strip("\"'“”‘’").strip()
+        if not q:
+            continue
+        k = q.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(q)
+    return out
+
+
+def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrases, before_s: float = 20.0,
+                       after_s: float = 30.0, delete_video: bool = True, log=None, progress=None) -> dict:
+    """Hunt one or more phrases through cached (not downloaded) channel videos, one video at a time.
+
+    `phrases` may be a list or a comma / semicolon / newline separated string. For each pending
+    placeholder: download the video -> transcribe (or use its subtitles) -> search for every phrase
+    -> where any phrase is found, cut a wide clip (before_s / after_s around each occurrence,
+    overlapping windows merge into one clip) into the Clip Library as a plain range cut. The
+    transcript is kept; with delete_video the downloaded video file is removed afterwards so only
+    the clips and the transcript stay. The catalogue entry is marked `hunted` so it stops showing
+    as pending.
     """
     log = log or (lambda s: None)
     progress = progress or (lambda d: None)
     root = root or ROOT
-    phrase = (phrase or "").strip()
-    if not phrase:
-        raise RuntimeError("Enter a phrase to look for.")
+    ph_list = split_phrases(phrases)
+    if not ph_list:
+        raise RuntimeError("Enter at least one phrase to look for (separate several with commas).")
     if not root or not os.path.isdir(root):
         raise RuntimeError("Open or create an archive first.")
     doc = read_catalogue(root)
@@ -2933,8 +2962,11 @@ def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrase: str, bef
     before_s = min(600.0, max(0.0, float(before_s)))
     after_s = min(600.0, max(0.0, float(after_s)))
     res = {"total": len(entries), "scanned": 0, "found": 0, "clips": [], "deleted": 0,
-           "no_hit": [], "errors": [], "cancelled": False, "phrase": phrase}
-    log(f"Phrase hunt: “{phrase}” — {len(entries)} cached video(s), window {before_s:g}s before / {after_s:g}s after")
+           "no_hit": [], "errors": [], "cancelled": False,
+           "phrases": ph_list, "found_phrases": []}
+    shown = ", ".join("“" + p_ + "”" for p_ in ph_list[:8]) + (f" … (+{len(ph_list) - 8})" if len(ph_list) > 8 else "")
+    log(f"Phrase hunt: {len(ph_list)} phrase(s) [{shown}] — {len(entries)} cached video(s), "
+        f"window {before_s:g}s before / {after_s:g}s after")
     for i, e in enumerate(entries):
         title = e.get("title") or e["id"]
         if _CANCEL.is_set():
@@ -2968,7 +3000,7 @@ def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrase: str, bef
             res["errors"].append(f"{title[:60]}: downloaded file not found in the archive")
             continue
         clips_here: list[str] = []
-        hits: list[dict] = []
+        total_hits = 0
         try:
             progress({"index": i + 1, "total": len(entries), "title": title, "stage": "transcribing"})
             words = transcribe_video(v, model, device, log=log)
@@ -2976,43 +3008,58 @@ def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrase: str, bef
                 _write_transcript_from_words(v, words)
             res["scanned"] += 1
             progress({"index": i + 1, "total": len(entries), "title": title, "stage": "searching"})
-            hits = _phrase_occurrences(phrase, words)
-            if hits:
-                res["found"] += 1
-                dur = float((probe(v["mp4"]) or {}).get("dur") or 0.0) or (words[-1]["e"] if words else 0.0)
-                spans = []
-                for h in hits:
+            # every phrase gets its own fuzzy search over the same word list
+            spans: list[dict] = []
+            dur = 0.0
+            for p_ in ph_list:
+                occ = _phrase_occurrences(p_, words)
+                if not occ:
+                    continue
+                total_hits += len(occ)
+                if p_ not in res["found_phrases"]:
+                    res["found_phrases"].append(p_)
+                log(f"  ✓ “{p_}” — {len(occ)} hit(s)")
+                if not dur:
+                    dur = float((probe(v["mp4"]) or {}).get("dur") or 0.0) or (words[-1]["e"] if words else 0.0)
+                for h in occ:
                     s0 = max(0.0, words[h["i0"]]["s"] - before_s)
                     s1 = min(dur, words[h["i1"]]["e"] + after_s) if dur else words[h["i1"]]["e"] + after_s
-                    spans.append((s0, s1))
-                spans.sort()
-                merged: list[tuple[float, float]] = []
-                for s0, s1 in spans:
-                    if merged and s0 <= merged[-1][1] + 0.5:
-                        merged[-1] = (merged[-1][0], max(merged[-1][1], s1))
+                    spans.append({"s0": s0, "s1": s1, "phrase": p_, "i0": h["i0"], "i1": h["i1"]})
+            if spans:
+                res["found"] += 1
+                spans.sort(key=lambda x: x["s0"])
+                merged: list[dict] = []
+                for sp_ in spans:
+                    if merged and sp_["s0"] <= merged[-1]["s1"] + 0.5:
+                        m = merged[-1]
+                        m["s1"] = max(m["s1"], sp_["s1"])
+                        if sp_["phrase"] not in m["phrases"]:
+                            m["phrases"].append(sp_["phrase"])
                     else:
-                        merged.append((s0, s1))
-                log(f"  ✓ found “{phrase}” {len(hits)}× — cutting {len(merged)} wide clip(s)")
+                        merged.append({"s0": sp_["s0"], "s1": sp_["s1"], "phrase": sp_["phrase"],
+                                       "phrases": [sp_["phrase"]], "i0": sp_["i0"], "i1": sp_["i1"]})
+                log(f"  cutting {len(merged)} wide clip(s) from {total_hits} hit(s)")
                 progress({"index": i + 1, "total": len(entries), "title": title, "stage": "cutting"})
-                for n, (s0, s1) in enumerate(merged, 1):
+                for n, m in enumerate(merged, 1):
+                    label = m["phrases"][0] if len(m["phrases"]) == 1 else " + ".join(m["phrases"])
                     order = max([c.get("order", 0) for c in library()] or [0]) + 1
-                    base = f"{order:03d}_HUNT_{slug(title, 26)}_{slug(phrase, 20)}"
+                    base = f"{order:03d}_HUNT_{slug(title, 26)}_{slug(label, 24)}"
                     name, k = base, 2
                     while os.path.exists(clip_path(name)):
                         name = f"{base}_{k}"
                         k += 1
-                    text = "".join(w["w"] for w in words[hits[0]["i0"]:hits[0]["i1"] + 1]).strip()
-                    meta = cut_range_clip(v, s0, s1, name, treatment="A", flip=False, text=text, log=log)
-                    meta.update({"key": phrase, "phrase": phrase, "act": "hunt",
+                    text = "".join(w["w"] for w in words[m["i0"]:m["i1"] + 1]).strip()
+                    meta = cut_range_clip(v, m["s0"], m["s1"], name, treatment="A", flip=False, text=text, log=log)
+                    meta.update({"key": label, "phrase": label, "phrases": list(m["phrases"]), "act": "hunt",
                                  "hunt_window": {"before": before_s, "after": after_s}})
                     write_json(_sidecar(meta["clip"]), meta)
                     clips_here.append(os.path.basename(meta["clip"]))
                     res["clips"].append(os.path.basename(meta["clip"]))
-                    log(f"    clip {n}/{len(merged)}: {os.path.basename(meta['clip'])}  [{fmt_tc(s0)} – {fmt_tc(s1)}]"
-                        f"  {s1 - s0:.1f}s")
+                    log(f"    clip {n}/{len(merged)}: {os.path.basename(meta['clip'])}  "
+                        f"[{fmt_tc(m['s0'])} – {fmt_tc(m['s1'])}]  {m['s1'] - m['s0']:.1f}s")
             else:
                 res["no_hit"].append(title)
-                log("  ✗ phrase not found")
+                log("  ✗ none of the phrases found")
         except Cancelled:
             res["cancelled"] = True
             log("Phrase hunt cancelled.")
@@ -3027,22 +3074,21 @@ def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrase: str, bef
             continue
 
         ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        hunt_info = {"phrases": ph_list, "clips": clips_here, "found": total_hits,
+                     "before": before_s, "after": after_s, "at": ts}
         if delete_video:
             removed = _remove_hunted_file(root, files[0])
-            e.update({"file": None, "status": "hunted", "hunted": ts,
-                      "hunt": {"phrase": phrase, "clips": clips_here, "found": len(hits),
-                               "before": before_s, "after": after_s, "at": ts}})
+            e.update({"file": None, "status": "hunted", "hunted": ts, "hunt": hunt_info})
             res["deleted"] += 1 if removed else 0
             log("  transcript kept · video file removed" if removed else "  transcript kept")
             rescan()
         else:
-            e.update({"file": files[0], "status": "downloaded",
-                      "hunted": ts, "hunt": {"phrase": phrase, "clips": clips_here, "found": len(hits),
-                                             "before": before_s, "after": after_s, "at": ts}})
+            e.update({"file": files[0], "status": "downloaded", "hunted": ts, "hunt": hunt_info})
         save_catalogue(doc, root)
     save_catalogue(doc, root)
     rescan()
-    log(f"Phrase hunt finished: {res['scanned']} scanned, {res['found']} with “{phrase}”, "
+    hits_txt = (" (“" + "”, “".join(res["found_phrases"]) + "”)") if res["found_phrases"] else ""
+    log(f"Phrase hunt finished: {res['scanned']} scanned, {res['found']} with hits{hits_txt}, "
         f"{len(res['clips'])} clip(s) cut" + (f", {res['deleted']} video(s) removed (transcripts kept)"
                                               if delete_video else "") + (f", {len(res['errors'])} error(s)"
                                                                          if res["errors"] else "") + ".")

@@ -72,13 +72,14 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   **Refresh channel** checks the saved channel(s) for new uploads and adds them as placeholders
   without downloading anything. (Selecting a placeholder locks cut / transcribe until it is
   downloaded.) **Hunt phrase…** searches the cached (not downloaded) videos one at a time: each
-  placeholder is downloaded, transcribed (or its subtitles used), searched for the phrase —
-  fuzzy, so a misheard word or two still counts — and where it is found a wide clip is cut
-  around every hit (`before` / `after` seconds, overlapping windows merge into one clip, plain
-  range cuts in the Clip Library). The transcript is kept and the downloaded video file is
-  removed afterwards, so the archive holds transcripts and clips only (untick the delete option
-  or change the window in Settings → Editing defaults; *Stop* cancels after the current step).
-  Scanned entries are marked hunted and no longer show as pending.
+  placeholder is downloaded, transcribed (or its subtitles used), searched for your **list of
+  phrases** (type or paste them separated by commas, semicolons or new lines — every phrase is
+  tried, fuzzy, so a misheard word or two still counts) and where any of them is found a wide
+  clip is cut around every hit (`before` / `after` seconds, overlapping windows merge into one
+  clip, plain range cuts in the Clip Library). The transcript is kept and the downloaded video
+  file is removed afterwards, so the archive holds transcripts and clips only (untick the
+  delete option or change the window in Settings → Editing defaults; *Stop* cancels after the
+  current step). Scanned entries are marked hunted and no longer show as pending.
   The list also lets you browse your videos, transcribe one or many, label speakers and
   give them names, read and search transcripts, preview a video and cut a range. Click any
   paragraph in a transcript and the preview jumps to that moment and plays — and as the video
