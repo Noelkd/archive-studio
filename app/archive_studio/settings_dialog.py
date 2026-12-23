@@ -444,8 +444,45 @@ class SettingsDialog(QDialog):
         self.chk_verify.setChecked(st["verify_clips"])
         form.addRow("", self.chk_verify)
         v.addLayout(form)
-        v.addWidget(_hint("Range cuts (Videos & Transcripts, Clip Library re-cut) and phrase cuts "
-                          "(Search & Cut) read these defaults; there are no treatment/flip options on the pages."))
+
+        # ---- phrase hunt: wide window around a phrase found in cached (not downloaded) videos ----
+        v.addSpacing(6)
+        v.addWidget(QLabel("<b>Phrase hunt (cached channel videos)</b>"))
+        hf = QFormLayout()
+        self.sp_hunt_before = QSpinBox()
+        self.sp_hunt_after = QSpinBox()
+        for sp, key, tip in (
+                (self.sp_hunt_before, "hunt_before_s",
+                 "Seconds kept BEFORE the phrase in a hunt clip (wide window for inspection). Default 20 s"),
+                (self.sp_hunt_after, "hunt_after_s",
+                 "Seconds kept AFTER the phrase in a hunt clip. Default 30 s")):
+            sp.setRange(0, 600)
+            sp.setSingleStep(5)
+            sp.setSuffix(" s")
+            sp.setValue(int(round(float(st[key]))))
+            sp.setToolTip(tip)
+        hrow = QHBoxLayout()
+        hrow.addWidget(QLabel("before"))
+        hrow.addWidget(self.sp_hunt_before)
+        hrow.addSpacing(12)
+        hrow.addWidget(QLabel("after"))
+        hrow.addWidget(self.sp_hunt_after)
+        hrow.addStretch()
+        hw = QWidget()
+        hw.setLayout(hrow)
+        hrow.setContentsMargins(0, 0, 0, 0)
+        hf.addRow("Window around the found phrase:", hw)
+        self.chk_hunt_del = QCheckBox("Delete the downloaded video after cutting — keep only the clips and "
+                                      "the transcript")
+        self.chk_hunt_del.setChecked(st["hunt_delete_video"])
+        self.chk_hunt_del.setToolTip("On: after a cached video has been hunted, the full video file is removed; "
+                                     "the clips in the Clip Library and the transcript stay. Off: the video is "
+                                     "kept as a normal downloaded video.")
+        hf.addRow("", self.chk_hunt_del)
+        v.addLayout(hf)
+        v.addWidget(_hint("Used by “Hunt phrase…” on Videos & Transcripts: cached videos are downloaded one at a "
+                          "time, transcribed, searched for the phrase and a wide clip is cut around every hit "
+                          "(overlapping windows merge into one clip). Hunt clips are plain range cuts."))
         v.addStretch()
         return w
 
@@ -609,6 +646,9 @@ class SettingsDialog(QDialog):
             "dl_subs": self.chk_subs.isChecked(),
             "auto_transcribe": self.chk_autotr.isChecked(),
             "edit_treat": self.cmb_treat.currentData() or "auto",
+            "hunt_before_s": float(self.sp_hunt_before.value()),
+            "hunt_after_s": float(self.sp_hunt_after.value()),
+            "hunt_delete_video": self.chk_hunt_del.isChecked(),
             "edit_flip": self.chk_flip.isChecked(),
             "edit_add_timeline": self.chk_add_tl.isChecked(),
             "verify_clips": self.chk_verify.isChecked(),

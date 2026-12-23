@@ -659,8 +659,12 @@ class MainWindow(QMainWindow):
         self.videos_page.set_videos(videos)
         n_tr = sum(1 for v in videos if v.get("has_transcript"))
         self.append_log(f"Workspace loaded: {len(videos)} video(s), {n_tr} with transcripts.")
-        self.status_label.setText(f"Ready — {len(self._library)} clips, {len(videos)} source video(s), "
-                                  f"{n_tr} transcript(s)")
+        cur = self.status_label.text()
+        if (not cur or cur.endswith("…") or cur.startswith(("Ready", "Refreshing", "Scanning", "Workspace",
+                                                            "Refresh", "Listing", "Creating cache", "Hunting",
+                                                            "Importing"))):
+            self.status_label.setText(f"Ready — {len(self._library)} clips, {len(videos)} source video(s), "
+                                      f"{n_tr} transcript(s)")
         pend_cat = getattr(self, "_pending_catalogue", None)
         pend_imp = getattr(self, "_pending_import", None)
         self._pending_catalogue = None

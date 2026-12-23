@@ -186,6 +186,8 @@ SETTINGS_DEFAULTS = {
     "dl_tabs": ["videos"],
     # editing defaults
     "edit_treat": "auto", "edit_flip": False, "edit_add_timeline": True, "verify_clips": True,
+    # phrase hunt over cached channel videos: wide window around the phrase, drop the full video afterwards
+    "hunt_before_s": 20.0, "hunt_after_s": 30.0, "hunt_delete_video": True,
     # title cards
     "card_style": 0, "card_seconds": 4.0,
     # timeline & export
@@ -246,6 +248,8 @@ def settings() -> dict:
     out["corrections"] = [[str(p[0]), str(p[1])] for p in out["corrections"]
                       if isinstance(p, (list, tuple)) and len(p) == 2 and str(p[0]).strip()]
     out["dl_tabs"] = [t for t in out["dl_tabs"] if t in YT_CHANNEL_TABS] or ["videos"]
+    out["hunt_before_s"] = min(600.0, max(0.0, out["hunt_before_s"]))
+    out["hunt_after_s"] = min(600.0, max(0.0, out["hunt_after_s"]))
     return out
 
 
@@ -2768,15 +2772,24 @@ def catalogue_refresh(root: str | None = None, log=None) -> dict:
             "new_titles": new_titles, "channels": names}
 
 
+def _catalogue_is_pending(e: dict, root: str | None) -> bool:
+    """True when the entry still needs downloading: no file in the archive and not hunted already."""
+    if e.get("hunted") or e.get("status") == "hunted":
+        return False
+    f = e.get("file")
+    if f and root and os.path.exists(os.path.join(root, f)):
+        return False
+    return True
+
+
 def catalogue_pending(root: str | None = None) -> list[dict]:
     """Placeholder rows for catalogued videos that aren't in the archive yet (shown in the video list)."""
     root = root or ROOT
     doc = read_catalogue(root)
     out: list[dict] = []
     for e in doc["entries"]:
-        f = e.get("file")
-        if f and root and os.path.exists(os.path.join(root, f)):
-            continue                                              # already downloaded into the archive
+        if not _catalogue_is_pending(e, root):
+            continue
         dur = e.get("duration")
         out.append({
             "id": e["id"], "title": e.get("title") or e["id"], "mp4": None, "pending": True,
@@ -2799,8 +2812,7 @@ def catalogue_download(root: str | None, ids: list[str] | None = None, log=None,
     tok = set(ids or [])
     targets = []
     for e in doc["entries"]:
-        f = e.get("file")
-        if f and os.path.exists(os.path.join(root, f)):
+        if not _catalogue_is_pending(e, root):
             continue
         if tok and e["id"] not in tok:
             continue
@@ -2844,3 +2856,213 @@ def catalogue_download(root: str | None, ids: list[str] | None = None, log=None,
         + (f", {len(errors)} error(s)" if errors else "") + (" (cancelled)." if cancelled else "."))
     return {"downloaded": downloaded, "errors": errors, "cancelled": cancelled, "total": total,
             "pending": len(catalogue_pending(root))}
+
+
+# ----------------------------------------------------------------------------- phrase hunt over the cache
+
+def _phrase_occurrences(phrase: str, words: list[dict], min_ratio: float = 0.62, max_hits: int = 12) -> list[dict]:
+    """All places `phrase` (fuzzy) appears in a word list -> [{"i0", "i1", "score"}] sorted by time."""
+    import difflib
+    pq = core.norm_words(phrase)
+    if not pq or not words:
+        return []
+    toks: list[tuple[str, int]] = []
+    for i, w in enumerate(words):
+        for t in core.norm_words(w.get("w", "")):
+            toks.append((t, i))
+    L = len(pq)
+    if not toks:
+        return []
+    hits: list[dict] = []
+    last_end = -1
+    i = 0
+    max_len = L + 2
+    while i < len(toks):
+        best = None
+        for ln in range(max(1, L - 1), min(max_len, len(toks) - i) + 1):
+            seg = [t for t, _ in toks[i:i + ln]]
+            if seg[0] != pq[0] and ln > 1 and seg[0] not in pq[:2]:
+                break                                  # cheap prune: starts unlike the phrase
+            r = difflib.SequenceMatcher(None, seg, pq).ratio()
+            if r >= min_ratio and (best is None or r > best[1]):
+                best = (ln, r)
+        if best:
+            ln, r = best
+            w0, w1 = toks[i][1], toks[i + ln - 1][1]
+            i0 = w0
+            if hits and i0 <= last_end + 1:            # overlapping / adjacent repeat: merge
+                hits[-1]["i1"] = max(hits[-1]["i1"], w1)
+                hits[-1]["score"] = max(hits[-1]["score"], round(r, 3))
+                last_end = hits[-1]["i1"]
+            else:
+                hits.append({"i0": i0, "i1": w1, "score": round(r, 3)})
+                last_end = w1
+            if len(hits) >= max_hits:
+                break
+            i += ln
+        else:
+            i += 1
+    return hits
+
+
+def hunt_cached_phrase(root: str | None, ids: list[str] | None, phrase: str, before_s: float = 20.0,
+                       after_s: float = 30.0, delete_video: bool = True, log=None, progress=None) -> dict:
+    """Hunt a phrase through cached (not downloaded) channel videos, one video at a time.
+
+    For each pending placeholder: download the video -> transcribe (or use its subtitles) -> search
+    for the phrase -> if found, cut a wide clip (before_s / after_s around each occurrence, overlapping
+    windows merged) into the Clip Library as a plain range cut. The transcript is kept; with
+    delete_video the downloaded video file is removed afterwards so only the clips and the transcript
+    stay. The catalogue entry is marked `hunted` so it stops showing as pending.
+    """
+    log = log or (lambda s: None)
+    progress = progress or (lambda d: None)
+    root = root or ROOT
+    phrase = (phrase or "").strip()
+    if not phrase:
+        raise RuntimeError("Enter a phrase to look for.")
+    if not root or not os.path.isdir(root):
+        raise RuntimeError("Open or create an archive first.")
+    doc = read_catalogue(root)
+    tok = set(ids or [])
+    entries = [e for e in doc["entries"] if _catalogue_is_pending(e, root) and (not tok or e["id"] in tok)]
+    if not entries:
+        raise RuntimeError("No pending cached videos to hunt through — create a cache or pick pending rows first.")
+    st = settings()
+    model, device = st["whisper_model"], st["whisper_device"]
+    before_s = min(600.0, max(0.0, float(before_s)))
+    after_s = min(600.0, max(0.0, float(after_s)))
+    res = {"total": len(entries), "scanned": 0, "found": 0, "clips": [], "deleted": 0,
+           "no_hit": [], "errors": [], "cancelled": False, "phrase": phrase}
+    log(f"Phrase hunt: “{phrase}” — {len(entries)} cached video(s), window {before_s:g}s before / {after_s:g}s after")
+    for i, e in enumerate(entries):
+        title = e.get("title") or e["id"]
+        if _CANCEL.is_set():
+            res["cancelled"] = True
+            log("Phrase hunt cancelled.")
+            break
+        progress({"index": i + 1, "total": len(entries), "title": title, "stage": "downloading"})
+        log(f"({i + 1}/{len(entries)}) {title[:80]}")
+        url = e.get("url") or f"https://www.youtube.com/watch?v={e['id']}"
+        try:
+            dl = download_urls([url], root=root, quality=st["dl_quality"], subtitles=st["dl_subs"],
+                               playlist=False, max_items=0, transcribe=False, model=model, device=device,
+                               log=log)
+        except Exception as ex:  # noqa: BLE001
+            res["errors"].append(f"{title[:60]}: {ex}")
+            log(f"  ✗ download failed: {ex}")
+            continue
+        if dl.get("cancelled"):
+            res["cancelled"] = True
+            log("Phrase hunt cancelled during download.")
+            break
+        files = dl.get("downloaded") or []
+        if not files:
+            errs = dl.get("errors") or ["no file was produced"]
+            res["errors"].extend(f"{title[:60]}: {x}" for x in errs[:2])
+            log(f"  ✗ download failed: {errs[0][:160]}")
+            continue
+        rescan()
+        v = next((x for x in _VIDEOS if os.path.basename(x["mp4"]) == files[0]), None)
+        if v is None:
+            res["errors"].append(f"{title[:60]}: downloaded file not found in the archive")
+            continue
+        clips_here: list[str] = []
+        hits: list[dict] = []
+        try:
+            progress({"index": i + 1, "total": len(entries), "title": title, "stage": "transcribing"})
+            words = transcribe_video(v, model, device, log=log)
+            if not v.get("has_transcript"):
+                _write_transcript_from_words(v, words)
+            res["scanned"] += 1
+            progress({"index": i + 1, "total": len(entries), "title": title, "stage": "searching"})
+            hits = _phrase_occurrences(phrase, words)
+            if hits:
+                res["found"] += 1
+                dur = float((probe(v["mp4"]) or {}).get("dur") or 0.0) or (words[-1]["e"] if words else 0.0)
+                spans = []
+                for h in hits:
+                    s0 = max(0.0, words[h["i0"]]["s"] - before_s)
+                    s1 = min(dur, words[h["i1"]]["e"] + after_s) if dur else words[h["i1"]]["e"] + after_s
+                    spans.append((s0, s1))
+                spans.sort()
+                merged: list[tuple[float, float]] = []
+                for s0, s1 in spans:
+                    if merged and s0 <= merged[-1][1] + 0.5:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], s1))
+                    else:
+                        merged.append((s0, s1))
+                log(f"  ✓ found “{phrase}” {len(hits)}× — cutting {len(merged)} wide clip(s)")
+                progress({"index": i + 1, "total": len(entries), "title": title, "stage": "cutting"})
+                for n, (s0, s1) in enumerate(merged, 1):
+                    order = max([c.get("order", 0) for c in library()] or [0]) + 1
+                    base = f"{order:03d}_HUNT_{slug(title, 26)}_{slug(phrase, 20)}"
+                    name, k = base, 2
+                    while os.path.exists(clip_path(name)):
+                        name = f"{base}_{k}"
+                        k += 1
+                    text = "".join(w["w"] for w in words[hits[0]["i0"]:hits[0]["i1"] + 1]).strip()
+                    meta = cut_range_clip(v, s0, s1, name, treatment="A", flip=False, text=text, log=log)
+                    meta.update({"key": phrase, "phrase": phrase, "act": "hunt",
+                                 "hunt_window": {"before": before_s, "after": after_s}})
+                    write_json(_sidecar(meta["clip"]), meta)
+                    clips_here.append(os.path.basename(meta["clip"]))
+                    res["clips"].append(os.path.basename(meta["clip"]))
+                    log(f"    clip {n}/{len(merged)}: {os.path.basename(meta['clip'])}  [{fmt_tc(s0)} – {fmt_tc(s1)}]"
+                        f"  {s1 - s0:.1f}s")
+            else:
+                res["no_hit"].append(title)
+                log("  ✗ phrase not found")
+        except Cancelled:
+            res["cancelled"] = True
+            log("Phrase hunt cancelled.")
+            break
+        except Exception as ex:  # noqa: BLE001
+            res["errors"].append(f"{title[:60]}: {ex}")
+            log(f"  ✗ {ex}")
+            log(f"  video kept on disk ({files[0]})")
+            e["file"] = files[0]
+            e["status"] = "downloaded"
+            save_catalogue(doc, root)
+            continue
+
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if delete_video:
+            removed = _remove_hunted_file(root, files[0])
+            e.update({"file": None, "status": "hunted", "hunted": ts,
+                      "hunt": {"phrase": phrase, "clips": clips_here, "found": len(hits),
+                               "before": before_s, "after": after_s, "at": ts}})
+            res["deleted"] += 1 if removed else 0
+            log("  transcript kept · video file removed" if removed else "  transcript kept")
+            rescan()
+        else:
+            e.update({"file": files[0], "status": "downloaded",
+                      "hunted": ts, "hunt": {"phrase": phrase, "clips": clips_here, "found": len(hits),
+                                             "before": before_s, "after": after_s, "at": ts}})
+        save_catalogue(doc, root)
+    save_catalogue(doc, root)
+    rescan()
+    log(f"Phrase hunt finished: {res['scanned']} scanned, {res['found']} with “{phrase}”, "
+        f"{len(res['clips'])} clip(s) cut" + (f", {res['deleted']} video(s) removed (transcripts kept)"
+                                              if delete_video else "") + (f", {len(res['errors'])} error(s)"
+                                                                         if res["errors"] else "") + ".")
+    return res
+
+
+def _remove_hunted_file(root: str, filename: str) -> bool:
+    """Delete the downloaded video (and its subtitle leftovers) after a hunt; the transcript stays."""
+    stem = os.path.splitext(filename)[0]
+    removed = False
+    try:
+        for n in os.listdir(root):
+            if n == filename or (os.path.splitext(n)[0] == stem and n.lower().endswith(
+                    (".vtt", ".srt", ".info.json", ".description", ".webm", ".m4a", ".part", ".ytdl"))):
+                try:
+                    os.remove(os.path.join(root, n))
+                    if n == filename:
+                        removed = True
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed

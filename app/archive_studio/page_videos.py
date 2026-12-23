@@ -140,6 +140,82 @@ class TranscribeWithDialog(QDialog):
                 "force": self.chk_force.isChecked()}
 
 
+class PhraseHuntDialog(QDialog):
+    """Phrase + wide window (seconds before/after) for hunting the cached channel videos."""
+
+    def __init__(self, parent, n_all: int, n_sel: int, st: dict | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Hunt phrase in cached videos")
+        self.setMinimumWidth(600)
+        st = st or br.settings()
+        lay = QVBoxLayout(self)
+        intro = QLabel("Each pending cached video is downloaded one at a time, transcribed (or its subtitles are "
+                       "used), then searched for the phrase. Where the phrase is found, a wide clip is cut around "
+                       "it into the Clip Library. The transcript is kept; the downloaded video file is removed "
+                       "afterwards (so the archive holds transcripts and clips, not the full video).")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color:#aaa;")
+        lay.addWidget(intro)
+        form = QFormLayout()
+        self.ed_phrase = QLineEdit()
+        self.ed_phrase.setPlaceholderText("the phrase to look for — e.g. a name or a sentence fragment")
+        form.addRow("Phrase:", self.ed_phrase)
+        self.sp_before = QDoubleSpinBox()
+        self.sp_after = QDoubleSpinBox()
+        for sp, key, tip in ((self.sp_before, "hunt_before_s", "Seconds kept before the phrase"),
+                             (self.sp_after, "hunt_after_s", "Seconds kept after the phrase")):
+            sp.setDecimals(0)
+            sp.setRange(0, 600)
+            sp.setSingleStep(5)
+            sp.setSuffix(" s")
+            sp.setValue(float(st[key]))
+            sp.setToolTip(tip + " — defaults live in Settings → Editing defaults")
+        wrow = QHBoxLayout()
+        wrow.setContentsMargins(0, 0, 0, 0)
+        wrow.addWidget(QLabel("before"))
+        wrow.addWidget(self.sp_before)
+        wrow.addSpacing(12)
+        wrow.addWidget(QLabel("after"))
+        wrow.addWidget(self.sp_after)
+        wrow.addStretch()
+        ww = QWidget()
+        ww.setLayout(wrow)
+        form.addRow("Window around the phrase:", ww)
+        self.cmb_scope = QComboBox()
+        self.cmb_scope.addItem(f"All pending cached videos ({n_all})", "all")
+        if n_sel:
+            self.cmb_scope.addItem(f"Selected placeholder(s) ({n_sel})", "selected")
+        self.cmb_scope.setToolTip("Which placeholders marked “not downloaded” to scan")
+        form.addRow("Videos to scan:", self.cmb_scope)
+        self.chk_del = QCheckBox("Delete the downloaded video after cutting — keep only the clips and the transcript")
+        self.chk_del.setChecked(bool(st["hunt_delete_video"]))
+        form.addRow("", self.chk_del)
+        lay.addLayout(form)
+        note = QLabel("Matching is fuzzy (a misheard word or two still counts). Overlapping windows around "
+                      "several hits in one video merge into a single clip. Default window: Settings → Editing "
+                      "defaults. Stop (Videos row) cancels after the current step.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#888; font-size:8.5pt;")
+        lay.addWidget(note)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Start hunt")
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _ok(self):
+        if not self.ed_phrase.text().strip():
+            QMessageBox.information(self, "Phrase needed", "Type the phrase to look for.")
+            return
+        self.accept()
+
+    def options(self) -> dict:
+        return {"phrase": " ".join(self.ed_phrase.text().split()),
+                "before": float(self.sp_before.value()), "after": float(self.sp_after.value()),
+                "delete_video": self.chk_del.isChecked(),
+                "scope": self.cmb_scope.currentData() or "all"}
+
+
 class TranscriptVersionsDialog(QDialog):
     """List / preview the saved versions of a transcript and restore one."""
 
@@ -310,10 +386,17 @@ class VideosPage(QWidget):
                                        "records — nothing is downloaded")
         self.btn_refresh_ch.setEnabled(False)
         self.btn_refresh_ch.clicked.connect(self._refresh_channel)
+        self.btn_hunt = QPushButton("Hunt phrase…")
+        self.btn_hunt.setToolTip("Look for a phrase in the cached (not downloaded) videos: each is downloaded one "
+                                 "at a time, transcribed and searched; wide clips are cut around every hit — the "
+                                 "transcript is kept and the full video is removed afterwards")
+        self.btn_hunt.setEnabled(False)
+        self.btn_hunt.clicked.connect(self._hunt_phrase)
         dl_row = QHBoxLayout()
         dl_row.addWidget(self.btn_dl)
         dl_row.addWidget(self.btn_dl_all)
         dl_row.addWidget(self.btn_refresh_ch)
+        dl_row.addWidget(self.btn_hunt)
         dl_row.addStretch()
         left = QWidget()
         lv = QVBoxLayout(left)
@@ -616,6 +699,7 @@ class VideosPage(QWidget):
         pend = sum(1 for v in self.videos if v.get("pending"))
         self.btn_dl_all.setEnabled(bool(pend))
         self.btn_dl_all.setText(f"Download all pending ({pend})" if pend else "Download all pending")
+        self.btn_hunt.setEnabled(bool(pend))
         try:
             has_ch = bool(br.read_catalogue()["channels"])
         except Exception:  # noqa: BLE001
@@ -1004,8 +1088,8 @@ class VideosPage(QWidget):
         self.win.log(msg)
         for e in (res.get("errors") or [])[:5]:
             self.win.log("  ✗ " + str(e)[:200])
-        self.win.status_msg(msg)
         self.win.reload_sources()
+        self.win.status_msg(msg)
 
     def _refresh_channel(self):
         try:
@@ -1019,6 +1103,54 @@ class VideosPage(QWidget):
             return
         self.win.run_task("Refreshing channel listing (no downloads)", br.catalogue_refresh,
                           self._refresh_done, br.ROOT)
+
+    def _hunt_phrase(self):
+        pending = [v for v in self.videos if v.get("pending")]
+        if not pending:
+            QMessageBox.information(self, "Nothing to hunt",
+                                    "No pending cached videos. Create or refresh a channel cache first — "
+                                    "placeholders marked “not downloaded” are what gets hunted.")
+            return
+        sel = [v for v in self.selected_videos() if v.get("pending")]
+        dlg = PhraseHuntDialog(self, len(pending), len(sel), br.settings())
+        if dlg.exec() != QDialog.Accepted:
+            return
+        opt = dlg.options()
+        vids = sel if opt["scope"] == "selected" else pending
+        ids = [v["id"] for v in vids]
+        try:
+            br.save_settings({"hunt_before_s": opt["before"], "hunt_after_s": opt["after"],
+                              "hunt_delete_video": opt["delete_video"]})
+        except Exception:  # noqa: BLE001
+            pass
+        br.clear_transcription_cancel()
+        self.btn_stop_tr.setEnabled(True)             # Stop cancels the hunt after the current step
+        label = f"Hunting “{opt['phrase'][:32]}” in {len(ids)} cached video(s)"
+        self.win.run_task(label, self._hunt_job, self._hunt_done, ids, opt["phrase"], opt["before"],
+                          opt["after"], opt["delete_video"], on_progress=self._hunt_progress)
+
+    @staticmethod
+    def _hunt_job(ids, phrase, before, after, delete_video, log=None, progress=None):
+        return br.hunt_cached_phrase(br.ROOT, ids, phrase, before, after, delete_video,
+                                     log=log, progress=progress)
+
+    def _hunt_progress(self, d: dict):
+        self.win.status_msg(f"Hunting {d.get('index', '?')}/{d.get('total', '?')}: "
+                            f"{str(d.get('title', ''))[:48]} — {d.get('stage', '')}")
+
+    def _hunt_done(self, res: dict):
+        self.btn_stop_tr.setEnabled(False)
+        br.clear_transcription_cancel()
+        msg = (f"Phrase hunt: {res.get('scanned', 0)} scanned, {res.get('found', 0)} with “{res.get('phrase', '')}”, "
+               f"{len(res.get('clips') or [])} clip(s) cut"
+               + (f", {res.get('deleted', 0)} video(s) removed (transcripts kept)" if res.get("deleted") else "")
+               + (" (cancelled)" if res.get("cancelled") else ""))
+        self.win.log(msg)
+        for e in (res.get("errors") or [])[:6]:
+            self.win.log("  ✗ " + str(e)[:200])
+        self.win.refresh_library()
+        self.win.reload_sources()          # starts the refresh task first…
+        self.win.status_msg(msg)           # …then keep the summary on the status bar
 
     def _refresh_done(self, res: dict):
         msg = (f"Channel refresh: {res.get('added', 0)} new video(s) added as placeholders, "
