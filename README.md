@@ -59,7 +59,10 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   link preselects only Shorts, otherwise your last choice is remembered). For a channel you
   then choose **Catalogue channel (no download)** — the default for a new/empty archive — or
   **Download everything now**. Cataloguing lists every video (a few seconds, nothing
-  downloaded) and stores a placeholder record for each one.
+  downloaded) and stores a placeholder record for each one. The **New archive…** dialog has the
+  same thing up front: paste a channel into its *YouTube channel* field and the tab options
+  appear right there — **Create archive** then builds the project with placeholders for the
+  ticked tabs and lands on Videos & Transcripts (nothing downloaded).
 - **Videos & Transcripts** — placeholders from a catalogued channel sit in the same list marked
   **not downloaded**; select one and press **Download**, or **Download all pending**.
   **Refresh channel** checks the saved channel(s) for new uploads and adds them as placeholders

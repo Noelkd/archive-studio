@@ -4,12 +4,12 @@ from __future__ import annotations
 import os
 import time
 
-from PySide6.QtCore import QPoint, Qt, QSize, QUrl
+from PySide6.QtCore import QPoint, Qt, QSize, QTimer, QUrl
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QApplication, QDialog, QDockWidget, QFileDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-                               QStackedWidget, QStatusBar, QVBoxLayout, QWidget, QCheckBox)
+                               QStackedWidget, QStatusBar, QVBoxLayout, QWidget, QCheckBox, QGroupBox)
 
 from . import bridge as br
 from .page_cards import CardsPage
@@ -62,8 +62,10 @@ class NewArchiveDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("New archive")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(600)
         self.path: str | None = None
+        self.channel_urls: list[str] = []        # channel links pasted into the dialog (optional)
+        self.channel_tabs: list[str] = []        # ticked channel tabs (videos / shorts / streams / playlists)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("e.g.  My Channel Archive")
         pref_parent = br.settings()["new_archive_parent"]          # Settings → Behaviour & Paths
@@ -90,11 +92,54 @@ class NewArchiveDialog(QDialog):
         self.loc_edit.textChanged.connect(self._preview)
         self._preview()
 
+        # optional: start the archive from a YouTube channel. The tab options stay hidden until a
+        # channel link is pasted into the field.
+        self.ch_edit = QLineEdit()
+        self.ch_edit.setPlaceholderText("optional — paste a YouTube channel link (@handle, /channel/…); "
+                                        "options appear after pasting")
+        self.ch_edit.setToolTip("Paste a YouTube channel URL. Its videos are listed as placeholder records "
+                                "(nothing is downloaded); you pick what to download later on Videos & Transcripts.")
+        self.ch_edit.textChanged.connect(self._queue_channel_detect)
+        self.ch_box = QGroupBox("YouTube channel detected — what should be listed?")
+        ch_lay = QVBoxLayout(self.ch_box)
+        ch_lay.setContentsMargins(10, 8, 10, 8)
+        self.lbl_channel = QLabel("")
+        self.lbl_channel.setWordWrap(True)
+        self.lbl_channel.setStyleSheet("color:#d8c08a;")
+        ch_lay.addWidget(self.lbl_channel)
+        ch_row = QHBoxLayout()
+        self.chk_tabs: dict[str, QCheckBox] = {}
+        for key, tip in (
+                ("videos", "The channel's Videos tab — /videos (regular uploads)"),
+                ("shorts", "The channel's Shorts tab — /shorts"),
+                ("streams", "Past live streams — /streams (also what a /live link points at)"),
+                ("playlists", "Every playlist on the channel — /playlists (a video can repeat across playlists)")):
+            cb = QCheckBox(br.YT_TAB_LABELS[key])
+            cb.setToolTip(tip)
+            cb.toggled.connect(self._queue_channel_detect)
+            self.chk_tabs[key] = cb
+            ch_row.addWidget(cb)
+        ch_row.addStretch()
+        ch_lay.addLayout(ch_row)
+        ch_note = QLabel("Every video on the ticked tabs becomes a placeholder record in the new archive — "
+                         "nothing is downloaded now. On Videos & Transcripts you can download only the ones "
+                         "you want, and “Refresh channel” lists new uploads later.")
+        ch_note.setWordWrap(True)
+        ch_note.setStyleSheet("color:#888; font-size:8.5pt;")
+        ch_lay.addWidget(ch_note)
+        self.ch_box.setVisible(False)
+        self._ch_shown = False
+        self._ch_timer = QTimer(self)
+        self._ch_timer.setSingleShot(True)
+        self._ch_timer.setInterval(300)
+        self._ch_timer.timeout.connect(self._detect_channel)
+
         form = QFormLayout()
         form.addRow("Archive name:", self.name_edit)
         form.addRow("Location:", loc_row)
         form.addRow("", self.chk_tr)
         form.addRow("", self.lbl_preview)
+        form.addRow("YouTube channel:", self.ch_edit)
 
         btn_cancel = QPushButton("Cancel")
         btn_cancel.clicked.connect(self.reject)
@@ -112,8 +157,54 @@ class NewArchiveDialog(QDialog):
                              "YouTube and other sites, import local files, or drop videos in yourself."))
         lay.addSpacing(6)
         lay.addLayout(form)
+        lay.addWidget(self.ch_box)
         lay.addSpacing(8)
         lay.addLayout(btns)
+
+    # ---- optional YouTube channel (options appear only after a channel link is pasted) ----
+    def _queue_channel_detect(self):
+        if hasattr(self, "_ch_timer"):
+            self._ch_timer.start()
+
+    def _detected_channels(self) -> list[dict]:
+        lines = [l.strip() for l in self.ch_edit.text().splitlines() if l.strip()]
+        out = []
+        for l in lines:
+            info = br.youtube_channel_info(l)
+            if info:
+                out.append(info)
+            elif l.startswith("@"):                    # typing "@na" — half a handle, ignore quietly
+                continue
+            else:
+                out.append(None)
+        return [i for i in out if i] if out else []
+
+    def _selected_tabs(self) -> list[str]:
+        return [t for t in br.YT_CHANNEL_TABS if self.chk_tabs[t].isChecked()]
+
+    def _apply_tab_checks(self, tabs):
+        for key, cb in self.chk_tabs.items():
+            cb.blockSignals(True)
+            cb.setChecked(key in tabs)
+            cb.blockSignals(False)
+
+    def _detect_channel(self):
+        chans = self._detected_channels()
+        if not chans:
+            self.ch_box.setVisible(False)
+            self._ch_shown = False
+            return
+        names = ", ".join(c["name"] for c in chans[:4]) + (f" (+{len(chans) - 4} more)" if len(chans) > 4 else "")
+        self.lbl_channel.setText(("YouTube channels: " if len(chans) > 1 else "YouTube channel: ") + names
+                                 + " — tick what to list:")
+        if not self._ch_shown:            # first detection: preselect from the URL or the last choice;
+            #                               afterwards the user's ticks are left alone
+            explicit = [c["tab"] for c in chans if c.get("tab")]
+            tabs = sorted(set(explicit)) if explicit else br.settings()["dl_tabs"]
+            self._apply_tab_checks(tabs or ["videos"])
+            self._ch_shown = True
+        self.ch_box.setVisible(True)
+        self.adjustSize()
 
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "Choose location", self.loc_edit.text().strip() or os.path.expanduser("~"))
@@ -126,12 +217,35 @@ class NewArchiveDialog(QDialog):
         self.lbl_preview.setText(f"Will create:  {os.path.join(loc, name)}" if name and loc else "")
 
     def _create(self):
+        channel_text = self.ch_edit.text().strip()
+        chans = self._detected_channels() if channel_text else []
+        if channel_text and not chans:
+            QMessageBox.information(self, "Not a channel link",
+                                    "The YouTube channel field doesn't contain a recognised channel link "
+                                    "(use youtube.com/@handle, /channel/…, /c/… or /user/…).\n\n"
+                                    "Clear the field to create a normal archive, or paste a channel link.")
+            return
+        tabs: list[str] = []
+        if chans:
+            tabs = self._selected_tabs()
+            if not tabs:
+                QMessageBox.information(self, "No channel tabs",
+                                        "Tick at least one of Videos, Shorts, Live streams or Playlists for the "
+                                        "YouTube channel — or clear the channel field.")
+                return
         try:
             self.path = br.create_archive(self.loc_edit.text().strip(), self.name_edit.text().strip(),
                                           self.chk_tr.isChecked())
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "Cannot create archive", str(e))
             return
+        if chans:
+            self.channel_urls = [c["base"] for c in chans]
+            self.channel_tabs = tabs
+            try:
+                br.save_settings({"dl_tabs": tabs})    # remember the tick choice
+            except Exception:  # noqa: BLE001
+                pass
         self.accept()
 
 
@@ -218,6 +332,7 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._library: list[dict] = []
         self._sources_loaded = False
+        self._pending_catalogue: tuple[list[str], list[str]] | None = None
 
         # ---- pages
         self.search_page = SearchPage(self)
@@ -368,8 +483,11 @@ class MainWindow(QMainWindow):
         dlg = NewArchiveDialog(self)
         if dlg.exec() == QDialog.Accepted and dlg.path:
             self.append_log(f"New archive created: {dlg.path}")
+            if dlg.channel_urls:
+                self._pending_catalogue = (list(dlg.channel_urls), list(dlg.channel_tabs))
             self.open_target(dlg.path, None)
-            self.goto_downloads()
+            if not dlg.channel_urls:
+                self.goto_downloads()        # with a channel: stay on Videos & Transcripts (placeholders arrive next)
 
     def open_target(self, root: str, single: str | None = None):
         if self._busy:
@@ -414,6 +532,21 @@ class MainWindow(QMainWindow):
         self.append_log(f"Workspace loaded: {len(videos)} video(s), {n_tr} with transcripts.")
         self.status_label.setText(f"Ready — {len(self._library)} clips, {len(videos)} source video(s), "
                                   f"{n_tr} transcript(s)")
+        pending = getattr(self, "_pending_catalogue", None)
+        if pending:
+            self._pending_catalogue = None
+            urls, tabs = pending
+            self.goto_page(self.videos_page)
+            self.run_task("Listing YouTube channel videos (no downloads)", br.catalogue_add_channels,
+                          self._catalogued_from_new, br.ROOT, urls, tabs)
+
+    def _catalogued_from_new(self, res: dict):
+        msg = (f"Listed {res.get('listed', 0)} video(s) on the channel — {res.get('added', 0)} placeholder(s) "
+               f"added · nothing downloaded. Pick what to download on Videos & Transcripts.")
+        self.append_log(msg)
+        self.status_label.setText(msg)
+        self.goto_page(self.videos_page)
+        self.reload_sources()
 
     def reload_sources(self):
         """Re-run the scan (e.g. after transcribing a video) without touching clips."""

@@ -74,6 +74,7 @@ class DownloadPage(QWidget):
         ch_note.setStyleSheet("color:#888; font-size:8.5pt;")
         ch_lay.addWidget(ch_note)
         self.channel_box.setVisible(False)
+        self._chan_shown = False
         self._chan_timer = QTimer(self)
         self._chan_timer.setSingleShot(True)
         self._chan_timer.setInterval(350)
@@ -196,16 +197,18 @@ class DownloadPage(QWidget):
         chans = self._detected_channels()
         if not chans:
             self.channel_box.setVisible(False)
+            self._chan_shown = False
             return
-        was_visible = self.channel_box.isVisible()
         names = ", ".join(c["name"] for c in chans[:4]) + (f" (+{len(chans) - 4} more)" if len(chans) > 4 else "")
         self.lbl_channel.setText(("YouTube channels: " if len(chans) > 1 else "YouTube channel: ")
                                  + names + " — tick what to download:")
-        if not was_visible:                       # first detection: preselect from the URL or the last choice
+        if not self._chan_shown:                  # first detection: preselect from the URL or the last choice;
+            #                                       afterwards the user's ticks are left alone
             explicit = [c["tab"] for c in chans if c.get("tab")]
             tabs = sorted(set(explicit)) if explicit else br.settings()["dl_tabs"]
             self._apply_tab_checks(tabs or ["videos"])
-            self.channel_box.setVisible(True)
+            self._chan_shown = True
+        self.channel_box.setVisible(True)
 
     # ---------------------------------------------------------------- actions
     def _download(self):
