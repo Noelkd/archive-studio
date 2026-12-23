@@ -1013,9 +1013,9 @@ class VideosPage(QWidget):
         except Exception:  # noqa: BLE001
             has_ch = False
         if not has_ch:
-            QMessageBox.information(self, "No channel catalogue",
-                                    "This archive has no channel catalogue yet — paste a YouTube channel link on "
-                                    "Import & Download and choose “Catalogue channel (no download)”.")
+            QMessageBox.information(self, "No channel cache",
+                                    "This archive has no channel cache yet — create one from a YouTube channel in "
+                                    "New archive (Target: YouTube channel → Create cache) or on Import & Download.")
             return
         self.win.run_task("Refreshing channel listing (no downloads)", br.catalogue_refresh,
                           self._refresh_done, br.ROOT)

@@ -45,7 +45,7 @@ class DownloadPage(QWidget):
         self.ed_urls.textChanged.connect(self._queue_channel_detect)
 
         # ---- YouTube channel options: shown only while the box contains a channel URL ----
-        self.channel_box = QGroupBox("YouTube channel detected — what should be downloaded?")
+        self.channel_box = QGroupBox("YouTube channel detected — what should be cached?")
         ch_lay = QVBoxLayout(self.channel_box)
         ch_lay.setContentsMargins(10, 8, 10, 8)
         self.lbl_channel = QLabel("")
@@ -67,9 +67,10 @@ class DownloadPage(QWidget):
             ch_row.addWidget(cb)
         ch_row.addStretch()
         ch_lay.addLayout(ch_row)
-        ch_note = QLabel("Each ticked tab is downloaded as a whole listing into this archive. A pasted tab "
-                         "link (…/shorts) preselects that tab; otherwise your last choice is remembered. "
-                         "Quality / subtitles / limit: Settings → Import & Download.")
+        ch_note = QLabel("Create cache loads every video on the ticked tabs into this project as placeholder "
+                         "records — nothing is downloaded; download the ones you want on Videos & Transcripts. "
+                         "A pasted tab link (…/shorts) preselects that tab; otherwise your last choice is "
+                         "remembered.")
         ch_note.setWordWrap(True)
         ch_note.setStyleSheet("color:#888; font-size:8.5pt;")
         ch_lay.addWidget(ch_note)
@@ -142,16 +143,16 @@ class DownloadPage(QWidget):
             if ver else f'yt-dlp is not installed — run: "{sys.executable}" -m pip install yt-dlp')
 
     def _catalogue_channels(self, ch_urls, tabs):
-        """List the channel(s) into placeholder records — no media is downloaded."""
+        """Create the cache: load the channel's videos into the project as placeholders — no media is downloaded."""
         self.progress.setValue(0)
-        self.lbl_cur.setText("Listing channel videos (no downloads)…")
-        ok = self.win.run_task("Listing YouTube channel videos (no downloads)", br.catalogue_add_channels,
+        self.lbl_cur.setText("Creating cache from channel (no downloads)…")
+        ok = self.win.run_task("Creating cache from YouTube channel (no downloads)", br.catalogue_add_channels,
                                self._catalogued, br.ROOT, ch_urls, tabs)
 
     def _catalogued(self, res: dict):
-        msg = (f"Listed {res.get('listed', 0)} video(s) on the channel — {res.get('added', 0)} new placeholder(s), "
-               f"{res.get('updated', 0)} refreshed · nothing downloaded. Pick what to download under "
-               f"Videos & Transcripts.")
+        msg = (f"Cache created: {res.get('listed', 0)} video(s) on the channel loaded into the project as "
+               f"placeholders ({res.get('added', 0)} new, {res.get('updated', 0)} refreshed) · nothing "
+               f"downloaded. Pick what to download on Videos & Transcripts.")
         self.win.log(msg)
         self.win.status_msg(msg)
         self.lbl_cur.setText(msg)
@@ -201,7 +202,7 @@ class DownloadPage(QWidget):
             return
         names = ", ".join(c["name"] for c in chans[:4]) + (f" (+{len(chans) - 4} more)" if len(chans) > 4 else "")
         self.lbl_channel.setText(("YouTube channels: " if len(chans) > 1 else "YouTube channel: ")
-                                 + names + " — tick what to download:")
+                                 + names + " — tick what to cache:")
         if not self._chan_shown:                  # first detection: preselect from the URL or the last choice;
             #                                       afterwards the user's ticks are left alone
             explicit = [c["tab"] for c in chans if c.get("tab")]
@@ -238,13 +239,13 @@ class DownloadPage(QWidget):
             box = QMessageBox(self)
             box.setWindowTitle("YouTube channel")
             box.setIcon(QMessageBox.Question)
-            box.setText("Catalogue the channel instead of downloading everything?")
+            box.setText("Create cache instead of downloading everything?")
             box.setInformativeText(
-                "Catalogue channel lists every video as a placeholder record (takes a few seconds, downloads "
-                "nothing). The placeholders appear under Videos & Transcripts, where you pick the ones to "
-                "download — and “Refresh channel” adds new uploads later without downloading them.\n\n"
-                "Or download the whole channel now as before.")
-            btn_cat = box.addButton("Catalogue channel (no download)", QMessageBox.AcceptRole)
+                "Create cache loads every video on the channel into the project as a placeholder record "
+                "(takes a few seconds, downloads nothing). The placeholders appear under Videos & Transcripts, "
+                "where you pick the ones to download — and “Refresh channel” adds new uploads later without "
+                "downloading them.\n\nOr download the whole channel now as before.")
+            btn_cat = box.addButton("Create cache", QMessageBox.AcceptRole)
             btn_all = box.addButton("Download everything now", QMessageBox.ActionRole)
             box.addButton(QMessageBox.Cancel)
             box.setDefaultButton(btn_cat if not has_media else btn_all)

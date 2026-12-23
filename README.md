@@ -57,12 +57,16 @@ Launch with the Desktop shortcut, `Archive Studio.bat` (Windows) or `./archive-s
   offers channel options right under the URL box: **Videos**, **Shorts**, **Live streams**
   and **Playlists** — each ticked tab is downloaded as a whole listing (a pasted `/shorts`
   link preselects only Shorts, otherwise your last choice is remembered). For a channel you
-  then choose **Catalogue channel (no download)** — the default for a new/empty archive — or
-  **Download everything now**. Cataloguing lists every video (a few seconds, nothing
-  downloaded) and stores a placeholder record for each one. The **New archive…** dialog has the
-  same thing up front: paste a channel into its *YouTube channel* field and the tab options
-  appear right there — **Create archive** then builds the project with placeholders for the
-  ticked tabs and lands on Videos & Transcripts (nothing downloaded).
+  then choose **Create cache** — loads every video on the channel into the project as a
+  placeholder record, nothing downloaded — or **Download everything now**.
+- **New archive…** has a **Target** list (services live in `app/archive_studio/targets.py` —
+  add one with `register_target(...)` and it appears automatically). For now:
+  **Folder** — optionally pick a source folder of videos (+ transcripts) to copy in, otherwise
+  an empty archive; and **YouTube channel** — paste the link and the Videos / Shorts / Live
+  streams / Playlists ticks appear; the primary button becomes **Create cache** and loads
+  every video into the project as placeholders without downloading. The archive name is
+  suggested from the target and always made a legal folder name (illegal characters removed,
+  reserved Windows names avoided, no trailing dots).
 - **Videos & Transcripts** — placeholders from a catalogued channel sit in the same list marked
   **not downloaded**; select one and press **Download**, or **Download all pending**.
   **Refresh channel** checks the saved channel(s) for new uploads and adds them as placeholders
