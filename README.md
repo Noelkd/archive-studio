@@ -144,5 +144,9 @@ Not in git: `venv/`, `ffmpeg/ffmpeg*`, `build/`, caches, local settings — setu
   per-video **speaker count** (Auto / 1 / 2 / 3 / 4+ — 4+ is only a hint and less accurate),
   **Stop** to cancel a running transcription / labelling after the current step, and
   **Add speaker labels** on any plain transcript (cached words, no re-transcription).
+  Whisper models load from the local cache first; a model that isn’t on this PC yet is
+  downloaded once on first use (unless Hugging Face offline mode is on — then the error tells
+  you to fetch it in Settings), and the model picker shows whether the selected model is
+  already on this PC.
 - CI runs the smoke test on Linux (offscreen GUI, card rendering with fallback fonts, cuts,
   assembly) as well as compile/import checks.

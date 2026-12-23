@@ -86,6 +86,12 @@ class SettingsDialog(QDialog):
         form.addRow("", self.lbl_model_hint)
         self.cmb_model.currentTextChanged.connect(
             lambda m_: self.lbl_model_hint.setText(MODEL_HINTS.get(m_, "")))
+        self.lbl_model_local = QLabel("")
+        self.lbl_model_local.setWordWrap(True)
+        self.lbl_model_local.setStyleSheet("font-size:8.5pt;")
+        form.addRow("", self.lbl_model_local)
+        self._cache_map: dict = {}
+        self.cmb_model.currentTextChanged.connect(self._update_model_local)
 
         self.cmb_device = QComboBox()
         self.cmb_device.addItems(br.TR_DEVICES)
@@ -322,9 +328,28 @@ class SettingsDialog(QDialog):
                 txt += f" of {inf['disk_total'] / 1e9:,.1f} GB"
         txt += f" · cache folder: {inf['cache_dir']}"
         self.lbl_space.setText(txt)
+        self._cache_map = {m["name"]: m for m in inf["models"]}
+        if hasattr(self, "lbl_model_local"):
+            self._update_model_local(self.cmb_model.currentText())
         sel = self.tbl_models.currentRow()
         if sel < 0 and inf["models"]:
             self.tbl_models.selectRow(0)
+
+    def _update_model_local(self, name: str):
+        """Say whether the selected Whisper model is on this PC (and what happens if it isn't)."""
+        m = getattr(self, "_cache_map", {}).get(name)
+        if not m:
+            self.lbl_model_local.setText("")
+            return
+        if m["downloaded"]:
+            self.lbl_model_local.setText(f"[ok] {name} is on this PC ({m['bytes'] / 1e6:,.0f} MB)")
+            self.lbl_model_local.setStyleSheet("font-size:8.5pt; color:#7c7;")
+        else:
+            self.lbl_model_local.setText(
+                f"[!] {name} is not downloaded yet — it is fetched automatically on first use "
+                f"(about {m['approx_mb']:,} MB, needs internet), or press “Download / refresh selected "
+                f"model” below to get it now.")
+            self.lbl_model_local.setStyleSheet("font-size:8.5pt; color:#c90;")
 
     def _download_selected_model(self):
         if self._dl_worker is not None and self._dl_worker.isRunning():

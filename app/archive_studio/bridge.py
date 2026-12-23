@@ -93,17 +93,62 @@ if not _IS_MAC:
     _setup_cuda_libs()
 
 _core_models: dict = {}
+_models_ready: set = set()
+
+
+def ensure_model_files(name: str, log=None) -> None:
+    """Make sure the Whisper model is in the local cache: use it offline-style, download if missing.
+
+    faster-whisper is always loaded with local_files_only=True so a cached model never touches the
+    network; when the model isn't on this PC yet we fetch it once here (unless Hugging Face offline
+    mode is on) so selecting a new model or re-transcribing just works instead of failing with
+    “LocalEntryNotFoundError”.
+    """
+    if name in _models_ready:
+        return
+    log = log or (lambda s: None)
+    try:
+        inf = next((m for m in model_cache_info()["models"] if m["name"] == name), None)
+    except Exception:  # noqa: BLE001
+        inf = None
+    if inf is not None and not inf["downloaded"]:
+        try:
+            from huggingface_hub import constants as _hf
+            offline = bool(getattr(_hf, "HF_HUB_OFFLINE", False))
+        except Exception:  # noqa: BLE001
+            offline = False
+        if offline:
+            raise RuntimeError(
+                f"Whisper model “{name}” is not downloaded yet and Hugging Face offline mode is on "
+                f"(HF_HUB_OFFLINE). Open Settings → Transcription → “Whisper models on this PC” and press "
+                f"“Download / refresh selected model” while online, or pick a model marked downloaded.")
+        log(f"Whisper model “{name}” is not on this PC yet — downloading it once "
+            f"(about {inf['approx_mb']:,} MB) …")
+        try:
+            download_model(name, log=log)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(
+                f"Could not download Whisper model “{name}”: {e}. Check your internet connection, or "
+                f"download it in Settings → Transcription → “Whisper models on this PC”.") from e
+    _models_ready.add(name)
 
 
 def _get_model(name: str, device: str):
     key = (name, device)
     if key not in _core_models:
+        ensure_model_files(name)
         from faster_whisper import WhisperModel
         kw = dict(device=device, compute_type="float16" if device == "cuda" else "int8",
                   local_files_only=True)
         if device != "cuda":
             kw["cpu_threads"] = 8
-        _core_models[key] = WhisperModel(name, **kw)
+        try:
+            _core_models[key] = WhisperModel(name, **kw)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(
+                f"Could not load Whisper model “{name}” on {device}: {e}. "
+                f"If the model is missing, download it in Settings → Transcription → “Whisper models on "
+                f"this PC”; if the GPU ran out of memory, try a smaller model or the cpu device.") from e
     return _core_models[key]
 
 
@@ -858,6 +903,7 @@ def transcribe_video(v: dict, model: str = "medium", device: str = "cuda", log=N
             + ("  [VAD on]" if vsig else ""))
         wav = os.path.join(WAV_DIR, stem + ".wav")
         core._extract(v["mp4"], wav)
+        ensure_model_files(model, log=log)           # fetch the model once if it isn't on this PC yet
         words = core._transcribe_wav(wav, 0.0, model, device, language=lang, prompt=prompt or None,
                                      vad_filter=bool(vsig), vad_params=_vad_params(vsig))
         try:
